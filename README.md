@@ -2,6 +2,13 @@
 
 Ứng dụng quét tài liệu Android native (Kotlin + Jetpack Compose + Material 3) theo phong cách **Adobe Scan**, hoạt động **100% offline** với mô hình AI nhận diện 4 góc tài liệu, bộ lọc tăng cường trang giấy sắc nét, OCR Tiếng Việt + Tiếng Anh, tự động lưu PDF và đồng bộ nhanh lên Google Drive.
 
+## Tải APK (Bản Release đã kiểm thử CI)
+
+- **Tải trực tiếp APK v3.2.0:** [DocScanPro-v3.2.0-release.apk](https://github.com/cuongnm221094-a11y/DocScanPro/releases/download/v3.2.0/DocScanPro-v3.2.0-release.apk)
+- **Trang phát hành (Releases):** [v3.2.0 (Latest)](https://github.com/cuongnm221094-a11y/DocScanPro/releases/latest)
+- **Thông số:** `com.docscan.pro` • Android 8.0+ (`minSdk 26` → `targetSdk 35`, `arm64-v8a` & `armeabi-v7a`) • `89.89 MB` (đã tích hợp sẵn model ONNX + OCR Tiếng Việt/Anh, ký APK Signature v2/v3)
+- **SHA-256:** `9f1b613f74cc0087ae233872ab20ff7f7af336840990d0a506d147d1d3509bdd`
+
 ## Tính năng chính (v3.2.0)
 
 - **AI nhận diện 4 góc tài liệu offline (`DocAligner LCNet-100` ONNX)**:
