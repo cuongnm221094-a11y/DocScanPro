@@ -3,6 +3,7 @@ name: Android CI
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
@@ -10,6 +11,8 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -33,9 +36,23 @@ jobs:
       - name: Build Release APK
         run: ./gradlew assembleRelease --stacktrace
 
+      - name: Prepare Release APK Filename
+        run: |
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+          mkdir -p release-assets
+          cp app/build/outputs/apk/release/app-release.apk "release-assets/DocScanPro-v${VERSION}-release.apk"
+
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: DocScanPro-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: release-assets/*.apk
           retention-days: 14
+
+      - name: Create GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/*.apk
+          generate_release_notes: true
