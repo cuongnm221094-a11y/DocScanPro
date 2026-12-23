@@ -6,7 +6,8 @@
 
 - **Tải trực tiếp APK v3.3.0:** [DocScanPro-v3.3.0-release.apk](https://github.com/cuongnm221094-a11y/DocScanPro/releases/download/v3.3.0/DocScanPro-v3.3.0-release.apk)
 - **Trang phát hành (Releases):** [v3.3.0 (Latest)](https://github.com/cuongnm221094-a11y/DocScanPro/releases/latest)
-- **Thông số:** `com.docscan.pro` • Android 8.0+ (`minSdk 26` → `targetSdk 35`, `arm64-v8a` & `armeabi-v7a`) • tích hợp sẵn model ONNX + OCR Tiếng Việt/Anh, ký APK Signature v2/v3
+- **Thông số:** `com.docscan.pro` • Android 8.0+ (`minSdk 26` → `targetSdk 35`, `arm64-v8a` & `armeabi-v7a`) • `90.00 MB` (đã tích hợp sẵn model ONNX + OCR Tiếng Việt/Anh, ký APK Signature v2/v3)
+- **SHA-256:** `59db8e815fc633edbdb1752a5fd82f28ce5c73a949a4c9944b54c03de13bad27`
 
 ## Tính năng chính (v3.3.0)
 
