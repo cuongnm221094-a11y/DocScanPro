@@ -114,7 +114,7 @@ interface DocScanDao {
 
 @Database(
     entities = [FolderEntity::class, DocumentEntity::class, PageEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class DocScanDatabase : RoomDatabase() {
@@ -132,6 +132,13 @@ abstract class DocScanDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pages ADD COLUMN filterIntensity REAL NOT NULL DEFAULT 1.0")
+                db.execSQL("ALTER TABLE pages ADD COLUMN sharpness REAL NOT NULL DEFAULT 0.0")
+            }
+        }
+
         fun getInstance(context: Context): DocScanDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -139,7 +146,7 @@ abstract class DocScanDatabase : RoomDatabase() {
                     DocScanDatabase::class.java,
                     "docscan_pro.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }

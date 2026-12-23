@@ -8,12 +8,18 @@ import com.docscan.pro.imaging.PerspectiveTransformer
 import com.docscan.pro.imaging.ScanFilter
 import com.docscan.pro.ocr.OcrEngine
 import com.docscan.pro.ocr.OcrLanguageMode
+import com.docscan.pro.ocr.OcrLayoutMode
 import com.docscan.pro.ocr.OcrPageResult
+import com.docscan.pro.ocr.OcrTextLine
+import com.docscan.pro.pdf.DocxExportEngine
+import com.docscan.pro.pdf.DocxPageContent
 import com.docscan.pro.pdf.ExportQuality
 import com.docscan.pro.pdf.PdfExportEngine
 import com.docscan.pro.pdf.PdfExportOptions
 import com.docscan.pro.pdf.PdfPageInput
 import com.docscan.pro.pdf.PdfPageSize
+import com.docscan.pro.pdf.PdfToolsEngine
+import com.docscan.pro.pdf.ReadingOrderMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
@@ -27,20 +33,24 @@ data class PendingCaptureInput(
     val sourceFile: File,
     val detectedQuad: DocumentQuad?,
     val filter: ScanFilter = ScanFilter.AUTO_COLOR,
-    val rotationDegrees: Int = 0
+    val rotationDegrees: Int = 0,
+    val filterIntensity: Float = 1.0f,
+    val sharpness: Float = 0f
 )
 
 /**
  * Single source of truth managing documents, folders, non-destructive scanned pages,
  * automatic PDF creation & MediaStore sync (`Downloads/DocScanPro`), offline OCR caching,
- * and custom PDF/JPG exports.
+ * Word (.docx) export, lossless PDF tools, draft session recovery, and custom PDF/JPG exports.
  */
 class DocumentRepository(
     private val context: Context,
     private val dao: DocScanDao,
     val ocrEngine: OcrEngine,
     val pdfExportEngine: PdfExportEngine,
-    val settingsRepository: AppSettingsRepository = AppSettingsRepository(context)
+    val settingsRepository: AppSettingsRepository = AppSettingsRepository(context),
+    val draftManager: ScanDraftManager = ScanDraftManager(context),
+    val pdfToolsEngine: PdfToolsEngine = PdfToolsEngine(context)
 ) {
     private val documentsRootDir: File by lazy {
         File(context.filesDir, "documents").apply { mkdirs() }
@@ -216,7 +226,9 @@ class DocumentRepository(
                 thumbnailFile = thumbFile,
                 quad = quad,
                 rotationDegrees = normRot,
-                filter = capture.filter
+                filter = capture.filter,
+                filterIntensity = capture.filterIntensity,
+                sharpness = capture.sharpness
             )
 
             dao.insertPage(
@@ -228,7 +240,9 @@ class DocumentRepository(
                     thumbnailPath = thumbFile.absolutePath,
                     cropQuadJson = quad.toJson(),
                     rotationDegrees = normRot,
-                    filterName = capture.filter.name
+                    filterName = capture.filter.name,
+                    filterIntensity = capture.filterIntensity,
+                    sharpness = capture.sharpness
                 )
             )
         }
@@ -381,7 +395,9 @@ class DocumentRepository(
         pageId: Long,
         filter: ScanFilter,
         brightness: Float,
-        contrast: Float
+        contrast: Float,
+        filterIntensity: Float = 1.0f,
+        sharpness: Float = 0f
     ) = withContext(Dispatchers.IO) {
         val page = dao.getPageById(pageId) ?: return@withContext
         reRenderPage(
@@ -389,6 +405,8 @@ class DocumentRepository(
                 filterName = filter.name,
                 brightness = brightness,
                 contrast = contrast,
+                filterIntensity = filterIntensity,
+                sharpness = sharpness,
                 updatedAt = System.currentTimeMillis()
             )
         )
@@ -399,7 +417,9 @@ class DocumentRepository(
         documentId: Long,
         filter: ScanFilter,
         brightness: Float,
-        contrast: Float
+        contrast: Float,
+        filterIntensity: Float = 1.0f,
+        sharpness: Float = 0f
     ) = withContext(Dispatchers.IO) {
         val pages = dao.getPagesForDocument(documentId)
         for (page in pages) {
@@ -408,11 +428,57 @@ class DocumentRepository(
                     filterName = filter.name,
                     brightness = brightness,
                     contrast = contrast,
+                    filterIntensity = filterIntensity,
+                    sharpness = sharpness,
                     updatedAt = System.currentTimeMillis()
                 )
             )
         }
         syncDocumentPdf(documentId)
+    }
+
+    /**
+     * Automatically detects mild text-line skew (`-4°..+4°`) on [pageId] and straightens the processed image.
+     * Returns the applied rotation correction angle in degrees (`0f` if page was already straight).
+     */
+    suspend fun deskewPage(pageId: Long): Float = withContext(Dispatchers.IO) {
+        val page = dao.getPageById(pageId) ?: return@withContext 0f
+        val procFile = File(page.processedPath)
+        if (!procFile.exists()) return@withContext 0f
+        val current = PerspectiveTransformer.decodeNormalizedBitmap(procFile)
+        val (deskewed, angle) = try {
+            PerspectiveTransformer.estimateAndApplySoftDeskew(current)
+        } catch (t: Throwable) {
+            current.recycle()
+            throw t
+        }
+        if (deskewed === current || kotlin.math.abs(angle) < 0.7f) {
+            current.recycle()
+            return@withContext 0f
+        }
+        try {
+            PerspectiveTransformer.saveBitmapJpeg(deskewed, procFile, quality = 95)
+            // Also refresh thumbnail
+            val scale = minOf(1f, 480f / maxOf(deskewed.width, deskewed.height).toFloat())
+            val thumb = android.graphics.Bitmap.createScaledBitmap(
+                deskewed,
+                (deskewed.width * scale).toInt().coerceAtLeast(1),
+                (deskewed.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+            try {
+                PerspectiveTransformer.saveBitmapJpeg(thumb, File(page.thumbnailPath), quality = 86)
+            } finally {
+                if (thumb !== deskewed) thumb.recycle()
+            }
+            dao.updatePage(page.copy(updatedAt = System.currentTimeMillis()))
+            dao.touchDocument(page.documentId)
+            syncDocumentPdf(page.documentId)
+        } finally {
+            current.recycle()
+            deskewed.recycle()
+        }
+        angle
     }
 
     private suspend fun reRenderPage(updated: PageEntity) {
@@ -424,7 +490,9 @@ class DocumentRepository(
             rotationDegrees = updated.rotationDegrees,
             filter = updated.filter(),
             brightness = updated.brightness,
-            contrast = updated.contrast
+            contrast = updated.contrast,
+            filterIntensity = updated.filterIntensity,
+            sharpness = updated.sharpness
         )
         dao.updatePage(updated)
         dao.touchDocument(updated.documentId)
@@ -459,10 +527,17 @@ class DocumentRepository(
     suspend fun runOcrOnPage(
         pageId: Long,
         mode: OcrLanguageMode = OcrLanguageMode.VIETNAMESE_ENGLISH,
+        layoutMode: OcrLayoutMode = OcrLayoutMode.AUTO,
+        preprocessForOcr: Boolean = false,
         syncPdfAfter: Boolean = true
     ): OcrPageResult? = withContext(Dispatchers.IO) {
         val page = dao.getPageById(pageId) ?: return@withContext null
-        val result = ocrEngine.recognizeFile(File(page.processedPath), mode)
+        val result = ocrEngine.recognizeFile(
+            imageFile = File(page.processedPath),
+            mode = mode,
+            layoutMode = layoutMode,
+            preprocessForOcr = preprocessForOcr
+        )
         dao.updatePage(
             page.copy(
                 ocrText = result.fullText,
@@ -477,11 +552,41 @@ class DocumentRepository(
         result
     }
 
+    /**
+     * Saves user-proofread OCR text and updates line-level OCR entries + Searchable PDF automatically.
+     */
     suspend fun updateManualOcrText(pageId: Long, editedText: String) = withContext(Dispatchers.IO) {
         val page = dao.getPageById(pageId) ?: return@withContext
         val existingResult = page.ocrResult()
-        val updatedResult = existingResult?.copy(fullText = editedText)
-            ?: OcrPageResult(fullText = editedText, lines = emptyList(), engineUsed = "Manual")
+        val editedLines = editedText
+            .replace("\r\n", "\n")
+            .split("\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+        val updatedLines: List<OcrTextLine> = when {
+            existingResult != null && existingResult.lines.size == editedLines.size -> {
+                existingResult.lines.mapIndexed { idx, oldLine ->
+                    oldLine.copy(text = editedLines[idx])
+                }
+            }
+            editedLines.isNotEmpty() -> {
+                val n = editedLines.size
+                val band = (0.86f / n).coerceIn(0.018f, 0.06f)
+                editedLines.mapIndexed { idx, txt ->
+                    val top = (0.06f + idx * band).coerceIn(0f, 0.94f)
+                    val bottom = (top + band * 0.78f).coerceIn(top + 0.01f, 0.98f)
+                    OcrTextLine(txt, left = 0.06f, top = top, right = 0.94f, bottom = bottom)
+                }
+            }
+            else -> emptyList()
+        }
+
+        val updatedResult = OcrPageResult(
+            fullText = editedText,
+            lines = updatedLines,
+            engineUsed = existingResult?.engineUsed?.let { "$it (Đã soát)" } ?: "Thủ công"
+        )
         dao.updatePage(
             page.copy(
                 ocrText = editedText,
@@ -490,11 +595,14 @@ class DocumentRepository(
             )
         )
         dao.touchDocument(page.documentId)
+        syncDocumentPdf(page.documentId)
     }
 
     suspend fun runOcrOnDocument(
         documentId: Long,
         mode: OcrLanguageMode = OcrLanguageMode.VIETNAMESE_ENGLISH,
+        layoutMode: OcrLayoutMode = OcrLayoutMode.AUTO,
+        preprocessForOcr: Boolean = false,
         onlyMissing: Boolean = false,
         syncPdfAfter: Boolean = true,
         onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
@@ -507,14 +615,20 @@ class DocumentRepository(
         }
         targets.forEachIndexed { idx, page ->
             onProgress(idx + 1, targets.size)
-            runOcrOnPage(page.id, mode, syncPdfAfter = false)
+            runOcrOnPage(
+                pageId = page.id,
+                mode = mode,
+                layoutMode = layoutMode,
+                preprocessForOcr = preprocessForOcr,
+                syncPdfAfter = false
+            )
         }
         if (syncPdfAfter && targets.isNotEmpty()) {
             syncDocumentPdf(documentId)
         }
     }
 
-    // Custom PDF & JPG Export (e.g., password-protected PDF, custom page size, or JPG gallery)
+    // Custom PDF, Word (.docx) & JPG Export
     suspend fun exportDocumentToPdf(
         documentId: Long,
         options: PdfExportOptions,
@@ -560,6 +674,94 @@ class DocumentRepository(
             dao.setPasswordProtectedFlag(documentId, true)
         }
         outFile
+    }
+
+    /**
+     * Exports a scanned document into an editable Microsoft Word (`.docx`) file,
+     * automatically running offline OCR on any pages that have not been recognized yet.
+     */
+    suspend fun exportDocumentToDocx(
+        documentId: Long,
+        fileName: String,
+        readingOrder: ReadingOrderMode = ReadingOrderMode.AUTO,
+        ocrModeForMissing: OcrLanguageMode = settingsRepository.current.defaultOcrMode,
+        preprocessForOcr: Boolean = false,
+        onStatus: (String) -> Unit = {}
+    ): File = withContext(Dispatchers.IO) {
+        val initialPages = dao.getPagesForDocument(documentId)
+        val missingCount = initialPages.count { it.ocrText.isBlank() && it.ocrResultJson.isNullOrBlank() }
+        if (missingCount > 0) {
+            runOcrOnDocument(
+                documentId = documentId,
+                mode = ocrModeForMissing,
+                preprocessForOcr = preprocessForOcr,
+                onlyMissing = true,
+                syncPdfAfter = false
+            ) { cur, tot ->
+                onStatus("Đang đọc chữ OCR trang $cur/$tot để tạo Word...")
+            }
+        }
+
+        val docWithPages = dao.getDocumentWithPages(documentId)
+            ?: error("Không tìm thấy tài liệu")
+        val docxPages = docWithPages.orderedPages.map { page ->
+            DocxPageContent(
+                fullText = page.ocrText,
+                lines = page.ocrResult()?.lines.orEmpty()
+            )
+        }
+
+        onStatus("Đang đóng gói file Word (.docx)...")
+        val safeName = PdfExportEngine.sanitizeFileName(fileName)
+        val outFile = File(exportsDir, "$safeName.docx")
+        DocxExportEngine.generateDocx(
+            pages = docxPages,
+            documentTitle = docWithPages.document.title,
+            readingOrder = readingOrder,
+            outputFile = outFile
+        )
+    }
+
+    /**
+     * Imports an existing PDF file into the DocScan Pro library as editable scanned pages
+     * (either keeping original page rendering or applying automatic whitening/enhancement).
+     */
+    suspend fun importPdfFileToDocument(
+        pdfFile: File,
+        customTitle: String? = null,
+        optimizeScan: Boolean = true,
+        filter: ScanFilter = if (optimizeScan) settingsRepository.current.defaultFilter else ScanFilter.ORIGINAL,
+        folderId: Long? = null,
+        onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }
+    ): Long? = withContext(Dispatchers.IO) {
+        val renderDir = File(context.cacheDir, "pdf_import_${UUID.randomUUID().toString().take(8)}")
+        val jpegs = try {
+            pdfToolsEngine.renderPdfToJpegs(pdfFile, renderDir, maxPageDim = 2400, onProgress = onProgress)
+        } catch (t: Throwable) {
+            renderDir.deleteRecursively()
+            throw t
+        }
+        if (jpegs.isEmpty()) {
+            renderDir.deleteRecursively()
+            return@withContext null
+        }
+
+        val captures = jpegs.map { jpg ->
+            PendingCaptureInput(
+                sourceFile = jpg,
+                detectedQuad = DocumentQuad.FULL_IMAGE,
+                filter = filter
+            )
+        }
+        try {
+            saveCapturedPages(
+                captures = captures,
+                folderId = folderId,
+                customTitle = customTitle
+            )
+        } finally {
+            renderDir.deleteRecursively()
+        }
     }
 
     suspend fun exportDocumentToGalleryJpg(

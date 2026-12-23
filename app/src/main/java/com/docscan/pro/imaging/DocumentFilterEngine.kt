@@ -10,7 +10,10 @@ import kotlin.math.roundToInt
 enum class ScanFilter(val displayNameVi: String) {
     ORIGINAL("Gốc"),
     AUTO_COLOR("Tự nhiên"),
+    BRIGHTEN("Làm sáng"),
+    SOFT_COLOR("Màu dịu"),
     LIGHT_COLOR("Tài liệu màu"),
+    INK_CRISP("Nét mực"),
     GRAYSCALE("Thang xám"),
     BLACK_AND_WHITE("Đen trắng"),
     WHITEBOARD("Bảng trắng");
@@ -21,6 +24,20 @@ enum class ScanFilter(val displayNameVi: String) {
     }
 }
 
+enum class FilterIntensity(val displayNameVi: String, val factor: Float) {
+    LIGHT("Nhẹ", 0.65f),
+    MEDIUM("Vừa", 1.0f),
+    STRONG("Mạnh", 1.35f);
+
+    companion object {
+        fun fromFactor(value: Float): FilterIntensity = when {
+            value < 0.82f -> LIGHT
+            value > 1.18f -> STRONG
+            else -> MEDIUM
+        }
+    }
+}
+
 /**
  * Adobe Scan–grade document enhancement engine using:
  * 1. **Multi-Scale Morphological Closing Illumination Normalization**:
@@ -28,11 +45,11 @@ enum class ScanFilter(val displayNameVi: String) {
  *    right up to the paper border without bleeding bright center paper into shadowed margins,
  *    while seamlessly falling back to wide-scale dilation only inside large solid dark logos/photos
  *    (zero hollowing, zero gray margin haze).
- * 2. **Adaptive Histogram Tone Curve**:
+ * 2. **Adaptive Histogram Tone Curve + Adjustable Intensity (`Nhẹ / Vừa / Mạnh`)**:
  *    Auto-calibrates paper white-point and dark-ink black-point from the inner 90% of the page,
  *    lifting dim/cloudy smartphone paper to pure white (`255`) and deepening hazy gray ink to crisp
  *    jet black (`~20–35`) while keeping thin table borders continuous.
- * 3. **Dark-Biased Micro-Sharpening & Chroma Preservation**:
+ * 3. **Dark-Biased Micro-Sharpening (`Chi tiết`) & Chroma Preservation**:
  *    Sharpens fine Vietnamese diacritics (`ắ, ệ, ộ, ư, Đ`) without white-halo erosion and preserves
  *    vivid red stamps, blue signatures, yellow highlighters, and colored logos on pure neutral white.
  */
@@ -50,9 +67,11 @@ object DocumentFilterEngine {
         source: Bitmap,
         filter: ScanFilter,
         brightness: Float = 0f,
-        contrast: Float = 1f
+        contrast: Float = 1f,
+        filterIntensity: Float = 1.0f,
+        sharpness: Float = 0f
     ): Bitmap {
-        if (filter == ScanFilter.ORIGINAL && brightness == 0f && contrast == 1f) {
+        if (filter == ScanFilter.ORIGINAL && brightness == 0f && contrast == 1f && sharpness == 0f) {
             return source.copy(Bitmap.Config.ARGB_8888, false)
         }
         val w = source.width
@@ -60,7 +79,16 @@ object DocumentFilterEngine {
         val pixels = IntArray(w * h)
         source.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        val processed = applyFilterToPixels(pixels, w, h, filter, brightness, contrast)
+        val processed = applyFilterToPixels(
+            src = pixels,
+            width = w,
+            height = h,
+            filter = filter,
+            brightness = brightness,
+            contrast = contrast,
+            filterIntensity = filterIntensity,
+            sharpness = sharpness
+        )
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         out.setPixels(processed, 0, w, 0, 0, w, h)
         return out
@@ -75,26 +103,74 @@ object DocumentFilterEngine {
         height: Int,
         filter: ScanFilter,
         brightness: Float = 0f,
-        contrast: Float = 1f
+        contrast: Float = 1f,
+        filterIntensity: Float = 1.0f,
+        sharpness: Float = 0f
     ): IntArray {
+        val intensity = filterIntensity.coerceIn(0.45f, 1.50f)
+        val sharpDelta = sharpness.coerceIn(-0.5f, 1.0f)
+
         val base = when (filter) {
-            ScanFilter.ORIGINAL -> src.copyOf()
+            ScanFilter.ORIGINAL -> {
+                val copy = src.copyOf()
+                if (sharpDelta > 0.04f) {
+                    applyUnsharpMaskInPlace(copy, width, height, amount = sharpDelta * 0.65f)
+                }
+                copy
+            }
 
             // Adobe Scan Auto Color (Default): snow-white paper, deep jet-black crisp text, vivid stamps/colors
             ScanFilter.AUTO_COLOR -> applyAdobeGradeColor(
                 src = src,
                 width = width,
                 height = height,
-                whitePointFactor = 0.945f,
-                whitePointMin = 0.89f,
-                whitePointMax = 0.95f,
-                blackPointScale = 0.84f,
+                whitePointFactor = (0.945f - (intensity - 1f) * 0.045f).coerceIn(0.87f, 0.97f),
+                whitePointMin = 0.87f,
+                whitePointMax = 0.96f,
+                blackPointScale = (0.84f * (0.86f + 0.14f * intensity)).coerceIn(0.65f, 0.96f),
                 blackPointMin = 0.14f,
-                blackPointMax = 0.44f,
-                inkGamma = 1.38f,
-                saturationBoost = 1.25f,
-                darkSharpen = 0.55f,
-                lightSharpen = 0.25f
+                blackPointMax = 0.46f,
+                inkGamma = (1.38f * (0.80f + 0.20f * intensity)).coerceIn(1.08f, 1.75f),
+                saturationBoost = (1.25f * (0.88f + 0.12f * intensity)).coerceIn(1.05f, 1.48f),
+                darkSharpen = (0.55f + sharpDelta * 0.55f).coerceIn(0.10f, 1.25f),
+                lightSharpen = (0.25f + sharpDelta * 0.22f).coerceIn(0.0f, 0.55f),
+                blendOriginal = if (intensity < 1f) ((1f - intensity) * 0.45f).coerceIn(0f, 0.28f) else 0f
+            )
+
+            // Brighten: gently lifts shadows & dark indoor photos while preserving natural paper softness
+            ScanFilter.BRIGHTEN -> applyAdobeGradeColor(
+                src = src,
+                width = width,
+                height = height,
+                whitePointFactor = (0.97f - (intensity - 1f) * 0.035f).coerceIn(0.91f, 0.985f),
+                whitePointMin = 0.90f,
+                whitePointMax = 0.98f,
+                blackPointScale = (0.52f * intensity).coerceIn(0.32f, 0.72f),
+                blackPointMin = 0.06f,
+                blackPointMax = 0.28f,
+                inkGamma = (1.12f * (0.88f + 0.12f * intensity)).coerceIn(0.98f, 1.32f),
+                saturationBoost = 1.08f,
+                darkSharpen = (0.32f + sharpDelta * 0.45f).coerceIn(0.05f, 0.95f),
+                lightSharpen = (0.14f + sharpDelta * 0.18f).coerceIn(0.0f, 0.40f),
+                blendOriginal = (0.20f * (1.2f - intensity * 0.5f)).coerceIn(0.05f, 0.30f)
+            )
+
+            // Soft Color: natural balanced look for magazines, brochures, colored charts & photos
+            ScanFilter.SOFT_COLOR -> applyAdobeGradeColor(
+                src = src,
+                width = width,
+                height = height,
+                whitePointFactor = (0.96f - (intensity - 1f) * 0.03f).coerceIn(0.90f, 0.975f),
+                whitePointMin = 0.90f,
+                whitePointMax = 0.97f,
+                blackPointScale = (0.64f * intensity).coerceIn(0.42f, 0.80f),
+                blackPointMin = 0.08f,
+                blackPointMax = 0.32f,
+                inkGamma = (1.18f * (0.85f + 0.15f * intensity)).coerceIn(1.02f, 1.42f),
+                saturationBoost = 1.12f,
+                darkSharpen = (0.38f + sharpDelta * 0.45f).coerceIn(0.05f, 1.0f),
+                lightSharpen = (0.16f + sharpDelta * 0.18f).coerceIn(0.0f, 0.42f),
+                blendOriginal = if (intensity < 1f) ((1f - intensity) * 0.55f).coerceIn(0f, 0.32f) else 0.08f
             )
 
             // Vivid Color Document: extra contrast & rich ink/colors for faded prints or dim light
@@ -102,44 +178,67 @@ object DocumentFilterEngine {
                 src = src,
                 width = width,
                 height = height,
-                whitePointFactor = 0.925f,
-                whitePointMin = 0.86f,
-                whitePointMax = 0.93f,
-                blackPointScale = 0.88f,
+                whitePointFactor = (0.925f - (intensity - 1f) * 0.045f).coerceIn(0.85f, 0.95f),
+                whitePointMin = 0.85f,
+                whitePointMax = 0.94f,
+                blackPointScale = (0.88f * (0.86f + 0.14f * intensity)).coerceIn(0.70f, 0.98f),
                 blackPointMin = 0.18f,
-                blackPointMax = 0.46f,
-                inkGamma = 1.48f,
-                saturationBoost = 1.40f,
-                darkSharpen = 0.65f,
-                lightSharpen = 0.25f
+                blackPointMax = 0.48f,
+                inkGamma = (1.48f * (0.82f + 0.18f * intensity)).coerceIn(1.18f, 1.85f),
+                saturationBoost = (1.40f * (0.88f + 0.12f * intensity)).coerceIn(1.15f, 1.65f),
+                darkSharpen = (0.65f + sharpDelta * 0.55f).coerceIn(0.15f, 1.35f),
+                lightSharpen = (0.25f + sharpDelta * 0.22f).coerceIn(0.0f, 0.55f),
+                blendOriginal = if (intensity < 1f) ((1f - intensity) * 0.35f).coerceIn(0f, 0.22f) else 0f
+            )
+
+            // Ink Crisp: laser-printed look for Vietnamese forms, invoices, contracts & receipts
+            ScanFilter.INK_CRISP -> applyAdobeGradeColor(
+                src = src,
+                width = width,
+                height = height,
+                whitePointFactor = (0.91f - (intensity - 1f) * 0.045f).coerceIn(0.84f, 0.935f),
+                whitePointMin = 0.83f,
+                whitePointMax = 0.93f,
+                blackPointScale = (0.92f * (0.88f + 0.12f * intensity)).coerceIn(0.75f, 1.0f),
+                blackPointMin = 0.22f,
+                blackPointMax = 0.52f,
+                inkGamma = (1.62f * (0.84f + 0.16f * intensity)).coerceIn(1.30f, 2.0f),
+                saturationBoost = 1.28f,
+                darkSharpen = (0.82f + sharpDelta * 0.55f).coerceIn(0.25f, 1.45f),
+                lightSharpen = (0.28f + sharpDelta * 0.20f).coerceIn(0.0f, 0.55f),
+                blendOriginal = 0f
             )
 
             ScanFilter.GRAYSCALE -> applyAdobeGradeGrayscale(
                 src = src,
                 width = width,
-                height = height
+                height = height,
+                intensity = intensity,
+                sharpDelta = sharpDelta
             )
 
             ScanFilter.BLACK_AND_WHITE -> applyAdobeGradeBlackAndWhite(
                 src = src,
                 width = width,
-                height = height
+                height = height,
+                intensity = intensity
             )
 
             ScanFilter.WHITEBOARD -> applyAdobeGradeColor(
                 src = src,
                 width = width,
                 height = height,
-                whitePointFactor = 0.90f,
-                whitePointMin = 0.84f,
-                whitePointMax = 0.91f,
-                blackPointScale = 0.85f,
+                whitePointFactor = (0.90f - (intensity - 1f) * 0.04f).coerceIn(0.83f, 0.93f),
+                whitePointMin = 0.82f,
+                whitePointMax = 0.92f,
+                blackPointScale = (0.85f * (0.86f + 0.14f * intensity)).coerceIn(0.68f, 0.96f),
                 blackPointMin = 0.16f,
-                blackPointMax = 0.42f,
-                inkGamma = 1.45f,
-                saturationBoost = 1.55f,
-                darkSharpen = 0.60f,
-                lightSharpen = 0.25f
+                blackPointMax = 0.44f,
+                inkGamma = (1.45f * (0.84f + 0.16f * intensity)).coerceIn(1.15f, 1.80f),
+                saturationBoost = (1.55f * (0.88f + 0.12f * intensity)).coerceIn(1.25f, 1.80f),
+                darkSharpen = (0.60f + sharpDelta * 0.50f).coerceIn(0.15f, 1.25f),
+                lightSharpen = (0.25f + sharpDelta * 0.20f).coerceIn(0.0f, 0.55f),
+                blendOriginal = 0f
             )
         }
 
@@ -247,10 +346,7 @@ object DocumentFilterEngine {
         rTight: Int,
         rWide: Int
     ): FloatArray {
-        // Morphological closing (dilate then erode): bridges text/tables while following shadow gradients!
         val tight = erodeSeparable(dilateSeparable(cell, gw, gh, rTight), gw, gh, rTight)
-
-        // Wide dilation fallback for giant solid dark logos/banners wider than 2*rTight
         val wide = blurSeparable(dilateSeparable(cell, gw, gh, rWide), gw, gh, max(2, rWide / 2))
 
         val sorted = tight.copyOf()
@@ -318,7 +414,6 @@ object DocumentFilterEngine {
         val inkP02 = percentile(0.002f)
 
         val whitePt = (paperP50 * whitePointFactor).coerceIn(whitePointMin, whitePointMax)
-        // If page is sparse (almost no ink at 0.8%), fall back to 0.2% or safe 0.24 blackPoint
         val effectiveInk = if (inkP08 > 0.72f) min(inkP02, 0.30f) else inkP08
         var blackPt = (effectiveInk * blackPointScale).coerceIn(blackPointMin, blackPointMax)
         if (whitePt - blackPt < 0.30f) {
@@ -340,7 +435,8 @@ object DocumentFilterEngine {
         inkGamma: Float,
         saturationBoost: Float,
         darkSharpen: Float,
-        lightSharpen: Float
+        lightSharpen: Float,
+        blendOriginal: Float = 0f
     ): IntArray {
         val surface = estimateBackgroundSurface(src, width, height)
         val gw = surface.gw
@@ -358,7 +454,6 @@ object DocumentFilterEngine {
         val invW = if (width > 1) (gw - 1).toFloat() / (width - 1).toFloat() else 0f
         val invH = if (height > 1) (gh - 1).toFloat() / (height - 1).toFloat() else 0f
 
-        // Pass 1: Local illumination-normalized reflectance
         for (y in 0 until height) {
             val fy = y * invH
             val y0 = fy.toInt().coerceIn(0, gh - 1)
@@ -404,7 +499,6 @@ object DocumentFilterEngine {
             }
         }
 
-        // Pass 2: Auto-calibrate paper white-point & ink black-point
         val (blackPt, whitePt) = computeAdaptiveToneEndpoints(
             rl = rlArr,
             width = width,
@@ -418,13 +512,14 @@ object DocumentFilterEngine {
         )
         val invSpan = 1f / (whitePt - blackPt).coerceAtLeast(0.25f)
 
-        // Precompute smooth Adobe-Scan S-curve LUT over [0..1]
         val lut = FloatArray(1025) { i ->
             val t = i / 1024f
             (t.toDouble().pow(inkGamma.toDouble()).toFloat() * 255f).coerceIn(0f, 255f)
         }
 
-        // Pass 3: Dark-biased edge-clamped sharpening + tone curve + chroma preservation
+        val keepBlend = blendOriginal.coerceIn(0f, 0.35f)
+        val mainBlend = 1f - keepBlend
+
         val dst = IntArray(n)
         for (y in 0 until height) {
             val row = y * width
@@ -456,7 +551,6 @@ object DocumentFilterEngine {
                 val rg = rgArr[idx]
                 val rb = rbArr[idx]
 
-                // Keep paper 100% pure neutral white while preserving red stamps, blue ink & yellow highlighters
                 val maxC = max(rr, max(rg, rb))
                 val minC = min(rr, min(rg, rb))
                 val chromaMag = maxC - minC
@@ -464,9 +558,18 @@ object DocumentFilterEngine {
                 val colorGate = ((chromaMag - 0.10f) / 0.14f).coerceIn(0f, 1f)
                 val chromaWeight = max(darkGate, colorGate) * saturationBoost * 255f
 
-                val outR = (outL + (rr - rl) * chromaWeight).coerceIn(0f, 255f)
-                val outG = (outL + (rg - rl) * chromaWeight).coerceIn(0f, 255f)
-                val outB = (outL + (rb - rl) * chromaWeight).coerceIn(0f, 255f)
+                var outR = (outL + (rr - rl) * chromaWeight).coerceIn(0f, 255f)
+                var outG = (outL + (rg - rl) * chromaWeight).coerceIn(0f, 255f)
+                var outB = (outL + (rb - rl) * chromaWeight).coerceIn(0f, 255f)
+
+                if (keepBlend > 0f) {
+                    val natR = (rr * 246f).coerceIn(0f, 255f)
+                    val natG = (rg * 246f).coerceIn(0f, 255f)
+                    val natB = (rb * 246f).coerceIn(0f, 255f)
+                    outR = (outR * mainBlend + natR * keepBlend).coerceIn(0f, 255f)
+                    outG = (outG * mainBlend + natG * keepBlend).coerceIn(0f, 255f)
+                    outB = (outB * mainBlend + natB * keepBlend).coerceIn(0f, 255f)
+                }
 
                 dst[idx] = (0xFF shl 24) or
                     (outR.roundToInt() shl 16) or
@@ -477,7 +580,13 @@ object DocumentFilterEngine {
         return dst
     }
 
-    private fun applyAdobeGradeGrayscale(src: IntArray, width: Int, height: Int): IntArray {
+    private fun applyAdobeGradeGrayscale(
+        src: IntArray,
+        width: Int,
+        height: Int,
+        intensity: Float,
+        sharpDelta: Float
+    ): IntArray {
         val surface = estimateBackgroundSurface(src, width, height)
         val gw = surface.gw
         val gh = surface.gh
@@ -525,18 +634,21 @@ object DocumentFilterEngine {
             rl = rlArr,
             width = width,
             height = height,
-            whitePointFactor = 0.94f,
-            whitePointMin = 0.88f,
-            whitePointMax = 0.945f,
-            blackPointScale = 0.85f,
+            whitePointFactor = (0.94f - (intensity - 1f) * 0.045f).coerceIn(0.86f, 0.96f),
+            whitePointMin = 0.86f,
+            whitePointMax = 0.955f,
+            blackPointScale = (0.85f * (0.86f + 0.14f * intensity)).coerceIn(0.68f, 0.96f),
             blackPointMin = 0.14f,
-            blackPointMax = 0.44f
+            blackPointMax = 0.46f
         )
         val invSpan = 1f / (whitePt - blackPt).coerceAtLeast(0.25f)
+        val gamma = (1.40 * (0.82 + 0.18 * intensity)).coerceIn(1.10, 1.80)
         val lut = IntArray(1025) { i ->
             val t = i / 1024f
-            (t.toDouble().pow(1.40).toFloat() * 255f).roundToInt().coerceIn(0, 255)
+            (t.toDouble().pow(gamma).toFloat() * 255f).roundToInt().coerceIn(0, 255)
         }
+        val darkSharp = (0.60f + sharpDelta * 0.55f).coerceIn(0.10f, 1.30f)
+        val lightSharp = (0.25f + sharpDelta * 0.22f).coerceIn(0.0f, 0.55f)
 
         val dst = IntArray(n)
         for (y in 0 until height) {
@@ -553,8 +665,8 @@ object DocumentFilterEngine {
                         ) * (1f / 9f)
                     val detail = rl - avg
                     when {
-                        detail < -0.015f -> rl + detail * 0.60f
-                        detail > 0.025f -> rl + detail * 0.25f
+                        detail < -0.015f -> rl + detail * darkSharp
+                        detail > 0.025f -> rl + detail * lightSharp
                         else -> rl
                     }
                 } else {
@@ -568,7 +680,12 @@ object DocumentFilterEngine {
         return dst
     }
 
-    private fun applyAdobeGradeBlackAndWhite(src: IntArray, width: Int, height: Int): IntArray {
+    private fun applyAdobeGradeBlackAndWhite(
+        src: IntArray,
+        width: Int,
+        height: Int,
+        intensity: Float
+    ): IntArray {
         val surface = estimateBackgroundSurface(src, width, height)
         val gw = surface.gw
         val gh = surface.gh
@@ -623,10 +740,12 @@ object DocumentFilterEngine {
             blackPointMin = 0.25f,
             blackPointMax = 0.52f
         )
-        // Crisp anti-aliased transition band centered in the upper-mid range so text & table lines pop cleanly
-        val mid = blackPt + (whitePt - blackPt) * 0.62f
-        val lo = (mid - 0.11f).coerceIn(0.28f, 0.72f)
-        val hi = (mid + 0.11f).coerceIn(lo + 0.12f, 0.90f)
+        // Intensity shifts B&W midpoint slightly higher (darker ink) or lower (lighter stroke)
+        val midBias = (0.62f + (intensity - 1f) * 0.14f).coerceIn(0.48f, 0.76f)
+        val mid = blackPt + (whitePt - blackPt) * midBias
+        val halfBand = (0.11f / intensity.coerceIn(0.75f, 1.35f)).coerceIn(0.06f, 0.15f)
+        val lo = (mid - halfBand).coerceIn(0.28f, 0.74f)
+        val hi = (mid + halfBand).coerceIn(lo + 0.10f, 0.91f)
         val invBand = 1f / (hi - lo)
 
         val dst = IntArray(n)
@@ -640,6 +759,35 @@ object DocumentFilterEngine {
             dst[i] = (0xFF shl 24) or (out shl 16) or (out shl 8) or out
         }
         return dst
+    }
+
+    private fun applyUnsharpMaskInPlace(pixels: IntArray, width: Int, height: Int, amount: Float) {
+        if (width < 3 || height < 3 || amount <= 0f) return
+        val copy = pixels.copyOf()
+        val k = (amount * 256f).roundToInt()
+        for (y in 1 until height - 1) {
+            val row = y * width
+            for (x in 1 until width - 1) {
+                val c = copy[row + x]
+                val u = copy[row - width + x]
+                val d = copy[row + width + x]
+                val l = copy[row + x - 1]
+                val r = copy[row + x + 1]
+                val cr = (c shr 16) and 0xFF
+                val cg = (c shr 8) and 0xFF
+                val cb = c and 0xFF
+                val br = (((u shr 16) and 0xFF) + ((d shr 16) and 0xFF) + ((l shr 16) and 0xFF) + ((r shr 16) and 0xFF)) shr 2
+                val bg = (((u shr 8) and 0xFF) + ((d shr 8) and 0xFF) + ((l shr 8) and 0xFF) + ((r shr 8) and 0xFF)) shr 2
+                val bb = ((u and 0xFF) + (d and 0xFF) + (l and 0xFF) + (r and 0xFF)) shr 2
+                val dr = cr - br
+                val dg = cg - bg
+                val db = cb - bb
+                val nr = if (abs(dr) > 8) (cr + ((dr * k) shr 8)).coerceIn(0, 255) else cr
+                val ng = if (abs(dg) > 8) (cg + ((dg * k) shr 8)).coerceIn(0, 255) else cg
+                val nb = if (abs(db) > 8) (cb + ((db * k) shr 8)).coerceIn(0, 255) else cb
+                pixels[row + x] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+            }
+        }
     }
 
     private fun dilateSeparable(src: FloatArray, w: Int, h: Int, radius: Int): FloatArray {

@@ -72,11 +72,17 @@ import com.docscan.pro.data.PendingCaptureInput
 import com.docscan.pro.imaging.DocumentEdgeDetector
 import com.docscan.pro.imaging.DocumentFilterEngine
 import com.docscan.pro.imaging.DocumentQuad
+import com.docscan.pro.imaging.FilterIntensity
 import com.docscan.pro.imaging.NormalizedPoint
 import com.docscan.pro.imaging.PerspectiveTransformer
 import com.docscan.pro.imaging.ScanFilter
 import com.docscan.pro.ui.theme.AdobeBlue
 import com.docscan.pro.ui.theme.ScanCyan
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.material.icons.filled.Compare
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.graphics.graphicsLayer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -88,8 +94,8 @@ import kotlin.math.roundToInt
 /**
  * Adobe Scan-style instant post-capture review overlay:
  * Immediately lets the user verify/drag the 4 document corners (with 2.2x magnifying loupe),
- * preview live filters (`Tự nhiên`, `Gốc`, `Tài liệu màu`, `Thang xám`, `Đen trắng`, `Bảng trắng`),
- * rotate 90°, and choose: `Chụp lại`, `+ Quét tiếp`, or `Lưu PDF`.
+ * preview live filters + intensity (`Nhẹ / Vừa / Mạnh`), pinch-to-zoom, hold-to-compare
+ * (`So với ảnh gốc`), rotate 90°, and choose: `Chụp lại`, `+ Quét tiếp`, or `Lưu PDF`.
  */
 @Composable
 fun QuickCaptureReviewOverlay(
@@ -105,10 +111,15 @@ fun QuickCaptureReviewOverlay(
 
     var sourceBitmap by remember(photoFile) { mutableStateOf<Bitmap?>(null) }
     var previewBitmap by remember(photoFile) { mutableStateOf<Bitmap?>(null) }
+    var warpedOriginalBitmap by remember(photoFile) { mutableStateOf<Bitmap?>(null) }
     var quad by remember(photoFile) { mutableStateOf(initialQuad ?: DocumentQuad.FULL_IMAGE) }
     var rotationDegrees by remember(photoFile) { mutableIntStateOf(0) }
     var selectedFilter by remember(photoFile) { mutableStateOf(initialFilter) }
+    var selectedIntensity by remember(photoFile) { mutableStateOf(FilterIntensity.MEDIUM) }
     var isPreviewMode by remember(photoFile) { mutableStateOf(false) }
+    var isComparingOriginal by remember(photoFile) { mutableStateOf(false) }
+    var previewScale by remember(photoFile) { mutableFloatStateOf(1f) }
+    var previewOffset by remember(photoFile) { mutableStateOf(Offset.Zero) }
     var isLoading by remember(photoFile) { mutableStateOf(true) }
     var isRenderingPreview by remember(photoFile) { mutableStateOf(false) }
     var activeHandle by remember { mutableIntStateOf(-1) }
@@ -128,7 +139,6 @@ fun QuickCaptureReviewOverlay(
                 } else if (initialQuad != null) {
                     initialQuad
                 } else {
-                    // Generous 4% inset so corners are immediately grabbable without cutting off text
                     DocumentQuad(
                         NormalizedPoint(0.04f, 0.04f),
                         NormalizedPoint(0.96f, 0.04f),
@@ -146,12 +156,12 @@ fun QuickCaptureReviewOverlay(
         isLoading = false
     }
 
-    // Re-render live preview whenever user switches into Preview mode or changes filter/rotation in Preview mode
-    LaunchedEffect(isPreviewMode, selectedFilter, rotationDegrees, quad, sourceBitmap) {
+    // Re-render live preview + aligned original comparison whenever user switches into Preview mode or edits filter/intensity
+    LaunchedEffect(isPreviewMode, selectedFilter, selectedIntensity, rotationDegrees, quad, sourceBitmap) {
         val bmp = sourceBitmap
         if (!isPreviewMode || bmp == null) return@LaunchedEffect
         isRenderingPreview = true
-        val rendered = withContext(Dispatchers.Default) {
+        val pair = withContext(Dispatchers.Default) {
             runCatching {
                 val warped = if (quad == DocumentQuad.FULL_IMAGE) {
                     bmp.copy(Bitmap.Config.ARGB_8888, false)
@@ -166,16 +176,22 @@ fun QuickCaptureReviewOverlay(
                     warped.recycle()
                     throw t
                 }
-                try {
-                    DocumentFilterEngine.applyFilter(rotated, selectedFilter)
-                } finally {
-                    rotated.recycle()
-                }
+                val filtered = DocumentFilterEngine.applyFilter(
+                    source = rotated,
+                    filter = selectedFilter,
+                    filterIntensity = selectedIntensity.factor
+                )
+                Pair(rotated, filtered)
             }.getOrNull()
         }
-        val old = previewBitmap
-        previewBitmap = rendered
-        old?.recycle()
+        if (pair != null) {
+            val oldOrig = warpedOriginalBitmap
+            val oldPrev = previewBitmap
+            warpedOriginalBitmap = pair.first
+            previewBitmap = pair.second
+            oldOrig?.recycle()
+            oldPrev?.recycle()
+        }
         isRenderingPreview = false
     }
 
@@ -183,6 +199,7 @@ fun QuickCaptureReviewOverlay(
         onDispose {
             sourceBitmap?.recycle()
             previewBitmap?.recycle()
+            warpedOriginalBitmap?.recycle()
         }
     }
 
@@ -190,7 +207,8 @@ fun QuickCaptureReviewOverlay(
         sourceFile = photoFile,
         detectedQuad = quad,
         filter = selectedFilter,
-        rotationDegrees = rotationDegrees
+        rotationDegrees = rotationDegrees,
+        filterIntensity = selectedIntensity.factor
     )
 
     Column(
@@ -218,9 +236,11 @@ fun QuickCaptureReviewOverlay(
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (isPreviewMode) "Xem trước (${selectedFilter.displayNameVi})"
-                    else "AI tự căn 4 góc • Kéo để chỉnh",
-                    color = Color.White.copy(alpha = 0.72f),
+                    text = if (isPreviewMode) {
+                        if (isComparingOriginal) "Đang xem Ảnh gốc chưa lọc"
+                        else "Xem trước (${selectedFilter.displayNameVi} • ${selectedIntensity.displayNameVi})"
+                    } else "AI tự căn 4 góc • Kéo để chỉnh",
+                    color = if (isComparingOriginal) ScanCyan else Color.White.copy(alpha = 0.72f),
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
@@ -241,7 +261,11 @@ fun QuickCaptureReviewOverlay(
                     color = if (!isPreviewMode) AdobeBlue else Color.Transparent,
                     modifier = Modifier
                         .clip(RoundedCornerShape(16.dp))
-                        .clickable { isPreviewMode = false }
+                        .clickable {
+                            isPreviewMode = false
+                            previewScale = 1f
+                            previewOffset = Offset.Zero
+                        }
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -285,7 +309,7 @@ fun QuickCaptureReviewOverlay(
             }
         }
 
-        // Main Interactive Crop or Live Preview Canvas
+        // Main Interactive Crop or Zoomable Live Preview Canvas
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -297,19 +321,94 @@ fun QuickCaptureReviewOverlay(
             if (isLoading || bmp == null) {
                 CircularProgressIndicator(color = ScanCyan)
             } else if (isPreviewMode) {
-                val pBmp = previewBitmap
-                if (pBmp != null && !pBmp.isRecycled) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = Color.White,
-                        shadowElevation = 6.dp
+                val activeBmp = if (isComparingOriginal) warpedOriginalBitmap else previewBitmap
+                if (activeBmp != null && !activeBmp.isRecycled) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(photoFile) {
+                                detectTransformGestures { _, pan, zoom, _ ->
+                                    val nextScale = (previewScale * zoom).coerceIn(1f, 4f)
+                                    previewScale = nextScale
+                                    previewOffset = if (nextScale > 1.02f) {
+                                        Offset(
+                                            (previewOffset.x + pan.x).coerceIn(-550f, 550f),
+                                            (previewOffset.y + pan.y).coerceIn(-750f, 750f)
+                                        )
+                                    } else Offset.Zero
+                                }
+                            }
+                            .pointerInput(photoFile) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        if (previewScale > 1.2f) {
+                                            previewScale = 1f
+                                            previewOffset = Offset.Zero
+                                        } else {
+                                            previewScale = 2.4f
+                                        }
+                                    }
+                                )
+                            },
+                        contentAlignment = Alignment.Center
                     ) {
-                        Image(
-                            bitmap = pBmp.asImageBitmap(),
-                            contentDescription = "Xem trước trang đã scan",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color.White,
+                            shadowElevation = 6.dp,
+                            modifier = Modifier.graphicsLayer(
+                                scaleX = previewScale,
+                                scaleY = previewScale,
+                                translationX = previewOffset.x,
+                                translationY = previewOffset.y
+                            )
+                        ) {
+                            Image(
+                                bitmap = activeBmp.asImageBitmap(),
+                                contentDescription = "Xem trước trang đã scan",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+
+                        // Hold-to-Compare "So với ảnh gốc" Pill
+                        if (selectedFilter != ScanFilter.ORIGINAL && warpedOriginalBitmap != null) {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = if (isComparingOriginal) AdobeBlue else Color.Black.copy(alpha = 0.68f),
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(10.dp)
+                                    .pointerInput(Unit) {
+                                        detectTapGestures(
+                                            onPress = {
+                                                isComparingOriginal = true
+                                                tryAwaitRelease()
+                                                isComparingOriginal = false
+                                            }
+                                        )
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        Icons.Default.Compare,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = if (isComparingOriginal) "Ảnh gốc" else "Giữ so ảnh gốc",
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
                 if (isRenderingPreview) {
@@ -588,6 +687,45 @@ fun QuickCaptureReviewOverlay(
                             fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
+                    }
+                }
+            }
+
+            if (selectedFilter != ScanFilter.ORIGINAL && isPreviewMode) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Cường độ:",
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontSize = 11.sp
+                    )
+                    FilterIntensity.entries.forEach { level ->
+                        val active = selectedIntensity == level
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (active) ScanCyan.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .border(
+                                    width = if (active) 1.dp else 0.dp,
+                                    color = if (active) ScanCyan else Color.Transparent,
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable { selectedIntensity = level }
+                        ) {
+                            Text(
+                                text = level.displayNameVi,
+                                color = if (active) ScanCyan else Color.White.copy(alpha = 0.8f),
+                                fontSize = 11.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
             }

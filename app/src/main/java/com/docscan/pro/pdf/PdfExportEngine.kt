@@ -36,9 +36,10 @@ enum class PdfPageSize(val displayNameVi: String) {
 }
 
 enum class ExportQuality(val displayNameVi: String, val jpegQuality: Int, val maxDimension: Int) {
-    HIGH("Cao (nét nhất)", 94, 4096),
-    MEDIUM("Trung bình (cân bằng)", 86, 2400),
-    COMPACT("Nhỏ gọn (nhẹ dung lượng)", 70, 1600)
+    HIGH("MAX · Giữ nét gốc", 95, 4096),
+    ULTRA_HD("Ultra HD · 300 PPI", 92, 3200),
+    MEDIUM("HD · 225 PPI", 86, 2400),
+    COMPACT("Tiết kiệm · 150 PPI", 72, 1600)
 }
 
 data class PdfPageInput(

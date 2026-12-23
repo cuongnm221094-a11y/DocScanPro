@@ -456,15 +456,7 @@ fun SettingsScreen(
                         FilterChip(
                             selected = settings.defaultQuality == q,
                             onClick = { settingsRepository.update { it.copy(defaultQuality = q) } },
-                            label = {
-                                Text(
-                                    when (q) {
-                                        ExportQuality.HIGH -> "Cao (nét nhất)"
-                                        ExportQuality.MEDIUM -> "Cân bằng"
-                                        ExportQuality.COMPACT -> "Nhỏ gọn"
-                                    }
-                                )
-                            }
+                            label = { Text(q.displayNameVi) }
                         )
                     }
                 }

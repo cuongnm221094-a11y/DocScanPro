@@ -11,6 +11,7 @@ import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -149,17 +150,19 @@ object PerspectiveTransformer {
         rotationDegrees: Int,
         filter: ScanFilter,
         brightness: Float = 0f,
-        contrast: Float = 1f
+        contrast: Float = 1f,
+        filterIntensity: Float = 1.0f,
+        sharpness: Float = 0f
     ) {
         val normRot = ((rotationDegrees % 360) + 360) % 360
         val isIdentityFullFrame = quad == DocumentQuad.FULL_IMAGE &&
             normRot == 0 &&
             filter == ScanFilter.ORIGINAL &&
             brightness == 0f &&
-            contrast == 1f
+            contrast == 1f &&
+            sharpness == 0f
 
         if (isIdentityFullFrame && readExifRotation(originalFile) == 0) {
-            // Bit-exact zero-loss copy: preserves 100% original sharpness (crucial for ML Kit AI scans!)
             processedFile.parentFile?.mkdirs()
             originalFile.copyTo(processedFile, overwrite = true)
             val decoded = decodeNormalizedBitmap(originalFile, maxDim = THUMBNAIL_MAX_DIM * 2)
@@ -200,7 +203,14 @@ object PerspectiveTransformer {
         }
 
         val filtered = try {
-            DocumentFilterEngine.applyFilter(rotated, filter, brightness, contrast)
+            DocumentFilterEngine.applyFilter(
+                source = rotated,
+                filter = filter,
+                brightness = brightness,
+                contrast = contrast,
+                filterIntensity = filterIntensity,
+                sharpness = sharpness
+            )
         } finally {
             rotated.recycle()
         }
@@ -216,6 +226,147 @@ object PerspectiveTransformer {
         } finally {
             filtered.recycle()
         }
+    }
+
+    /**
+     * Renders the cropped & rotated UNFILTERED original page for 1:1 `"So với ảnh gốc"` hold-to-compare.
+     */
+    fun renderOriginalComparePreview(
+        originalFile: File,
+        quad: DocumentQuad,
+        rotationDegrees: Int,
+        maxDim: Int = 1400
+    ): Bitmap {
+        val decoded = decodeNormalizedBitmap(originalFile, maxDim = maxDim)
+        val warped = try {
+            if (quad == DocumentQuad.FULL_IMAGE) {
+                decoded
+            } else {
+                warpPerspective(decoded, quad, maxDimension = maxDim).also {
+                    if (it !== decoded) decoded.recycle()
+                }
+            }
+        } catch (t: Throwable) {
+            decoded.recycle()
+            throw t
+        }
+        val normRot = ((rotationDegrees % 360) + 360) % 360
+        return try {
+            val r = rotateBitmap(warped, normRot)
+            if (r !== warped) warped.recycle()
+            r
+        } catch (t: Throwable) {
+            warped.recycle()
+            throw t
+        }
+    }
+
+    /**
+     * Estimates mild document text-line skew (`-4.0° .. +4.0°`) via horizontal projection-profile variance
+     * and straightens the bitmap cleanly on a white background when a meaningful skew (`>= 0.7°`) is detected.
+     */
+    fun estimateAndApplySoftDeskew(source: Bitmap): Pair<Bitmap, Float> {
+        val angle = estimateSkewAngleDegrees(source)
+        if (kotlin.math.abs(angle) < 0.7f) return Pair(source, 0f)
+
+        val out = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        canvas.drawColor(android.graphics.Color.WHITE)
+        val matrix = Matrix().apply {
+            postRotate(angle, source.width * 0.5f, source.height * 0.5f)
+        }
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(source, matrix, paint)
+        return Pair(out, angle)
+    }
+
+    /**
+     * Pure projection-profile skew estimator (scans `-4.0°..+4.0°` in `0.5°` steps).
+     * Returns the correction rotation angle in degrees (positive = clockwise), or `0f` if straight.
+     */
+    fun estimateSkewAngleDegrees(bitmap: Bitmap): Float {
+        val targetMax = 280
+        val longest = max(bitmap.width, bitmap.height)
+        val scale = min(1f, targetMax.toFloat() / longest.toFloat())
+        val w = (bitmap.width * scale).roundToInt().coerceAtLeast(32)
+        val h = (bitmap.height * scale).roundToInt().coerceAtLeast(32)
+        val small = if (scale < 0.99f) Bitmap.createScaledBitmap(bitmap, w, h, true) else bitmap
+        val pixels = IntArray(w * h)
+        small.getPixels(pixels, 0, w, 0, 0, w, h)
+        if (small !== bitmap) small.recycle()
+
+        return estimateSkewAngleFromPixels(pixels, w, h)
+    }
+
+    internal fun estimateSkewAngleFromPixels(pixels: IntArray, w: Int, h: Int): Float {
+        if (w < 32 || h < 32) return 0f
+        // Extract dark ink points inside inner 84% of page
+        val xs = IntArray(w * h)
+        val ys = IntArray(w * h)
+        var count = 0
+        var sumLuma = 0L
+        for (px in pixels) {
+            val r = (px shr 16) and 0xFF
+            val g = (px shr 8) and 0xFF
+            val b = px and 0xFF
+            sumLuma += (77 * r + 150 * g + 29 * b) shr 8
+        }
+        val meanLuma = (sumLuma / pixels.size).toInt()
+        val inkThreshold = (meanLuma * 0.78f).toInt().coerceIn(50, 195)
+
+        val x0 = (w * 0.08f).toInt()
+        val x1 = (w * 0.92f).toInt()
+        val y0 = (h * 0.08f).toInt()
+        val y1 = (h * 0.92f).toInt()
+        for (y in y0 until y1) {
+            val row = y * w
+            for (x in x0 until x1) {
+                val px = pixels[row + x]
+                val luma = (77 * ((px shr 16) and 0xFF) + 150 * ((px shr 8) and 0xFF) + 29 * (px and 0xFF)) shr 8
+                if (luma < inkThreshold) {
+                    xs[count] = x - w / 2
+                    ys[count] = y - h / 2
+                    count++
+                }
+            }
+        }
+        if (count < 80) return 0f
+
+        val bins = h + 40
+        val hist = IntArray(bins)
+
+        fun scoreAngle(deg: Float): Double {
+            hist.fill(0)
+            val rad = Math.toRadians(deg.toDouble())
+            val sinA = kotlin.math.sin(rad)
+            val cosA = kotlin.math.cos(rad)
+            val halfBins = bins / 2
+            for (i in 0 until count) {
+                val ry = (xs[i] * sinA + ys[i] * cosA).roundToInt() + halfBins
+                if (ry in 0 until bins) hist[ry]++
+            }
+            var sumSq = 0.0
+            for (v in hist) sumSq += v.toDouble() * v.toDouble()
+            return sumSq
+        }
+
+        val zeroScore = scoreAngle(0f)
+        var bestAngle = 0f
+        var bestScore = zeroScore
+
+        var a = -4.0f
+        while (a <= 4.01f) {
+            if (kotlin.math.abs(a) >= 0.5f) {
+                val sc = scoreAngle(a)
+                if (sc > bestScore) {
+                    bestScore = sc
+                    bestAngle = a
+                }
+            }
+            a += 0.5f
+        }
+        // Only apply deskew when projection energy improves significantly (> 12%)
+        return if (bestScore > zeroScore * 1.12) bestAngle else 0f
     }
 
     /**

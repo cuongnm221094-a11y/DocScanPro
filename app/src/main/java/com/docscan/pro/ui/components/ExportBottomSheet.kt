@@ -4,6 +4,8 @@ import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,6 +17,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
@@ -53,19 +57,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.docscan.pro.data.DocumentRepository
 import com.docscan.pro.data.DocumentWithPages
 import com.docscan.pro.ocr.OcrLanguageMode
+import com.docscan.pro.pdf.DocxExportEngine
 import com.docscan.pro.pdf.ExportQuality
+import com.docscan.pro.pdf.GoogleDriveUploader
 import com.docscan.pro.pdf.PdfExportOptions
 import com.docscan.pro.pdf.PdfPageSize
+import com.docscan.pro.pdf.ReadingOrderMode
 import com.docscan.pro.pdf.ShareHelper
 import kotlinx.coroutines.launch
 import java.io.File
 
-private enum class ExportFormat { PDF, JPG }
+private enum class ExportFormat { PDF, DOCX, JPG }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ExportBottomSheet(
     document: DocumentWithPages,
@@ -85,6 +93,11 @@ fun ExportBottomSheet(
     var password by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
+
+    // Word (.docx) options
+    var readingOrder by remember { mutableStateOf(ReadingOrderMode.AUTO) }
+    var wordOcrMode by remember { mutableStateOf(repository.settingsRepository.current.defaultOcrMode) }
+    var wordPreprocessOcr by remember { mutableStateOf(false) }
 
     var isExporting by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("") }
@@ -115,60 +128,97 @@ fun ExportBottomSheet(
             isExporting = true
             errorText = null
             try {
-                if (format == ExportFormat.PDF) {
-                    statusText = "Đang chuẩn bị tạo PDF..."
-                    val pdfFile = repository.exportDocumentToPdf(
-                        documentId = document.document.id,
-                        options = PdfExportOptions(
-                            fileName = fileName.trim(),
-                            pageSize = pageSize,
-                            quality = quality,
-                            searchable = searchablePdf,
-                            password = if (protectWithPassword) password else null
-                        ),
-                        ocrModeForMissing = OcrLanguageMode.VIETNAMESE_ENGLISH,
-                        onStatus = { statusText = it }
-                    )
-
-                    if (shareImmediately) {
-                        ShareHelper.sharePdf(context, pdfFile, fileName.trim())
-                        onDismiss()
-                    } else {
-                        statusText = "Đang lưu vào Downloads/DocScanPro..."
-                        val savedUri = repository.pdfExportEngine.savePdfToPublicDownloads(
-                            sourcePdf = pdfFile,
-                            displayName = fileName.trim()
+                when (format) {
+                    ExportFormat.PDF -> {
+                        statusText = "Đang chuẩn bị tạo PDF..."
+                        val pdfFile = repository.exportDocumentToPdf(
+                            documentId = document.document.id,
+                            options = PdfExportOptions(
+                                fileName = fileName.trim(),
+                                pageSize = pageSize,
+                                quality = quality,
+                                searchable = searchablePdf,
+                                password = if (protectWithPassword) password else null
+                            ),
+                            ocrModeForMissing = repository.settingsRepository.current.defaultOcrMode,
+                            onStatus = { statusText = it }
                         )
-                        if (savedUri != null) {
+
+                        if (shareImmediately) {
+                            ShareHelper.sharePdf(context, pdfFile, fileName.trim())
+                            onDismiss()
+                        } else {
+                            statusText = "Đang lưu vào Downloads/DocScanPro..."
+                            val savedUri = repository.pdfExportEngine.savePdfToPublicDownloads(
+                                sourcePdf = pdfFile,
+                                displayName = fileName.trim()
+                            )
+                            if (savedUri != null) {
+                                Toast.makeText(
+                                    context,
+                                    "Đã lưu PDF vào Downloads/DocScanPro",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                onDismiss()
+                            } else {
+                                errorText = "Không thể lưu vào thư mục Downloads"
+                            }
+                        }
+                    }
+
+                    ExportFormat.DOCX -> {
+                        statusText = "Đang chuyển sang file Word (.docx)..."
+                        val docxFile = repository.exportDocumentToDocx(
+                            documentId = document.document.id,
+                            fileName = fileName.trim(),
+                            readingOrder = readingOrder,
+                            ocrModeForMissing = wordOcrMode,
+                            preprocessForOcr = wordPreprocessOcr,
+                            onStatus = { statusText = it }
+                        )
+                        if (shareImmediately) {
+                            ShareHelper.shareDocx(context, docxFile, fileName.trim())
+                            onDismiss()
+                        } else {
+                            statusText = "Đang lưu Word vào Downloads/DocScanPro..."
+                            val savedUri = DocxExportEngine.saveDocxToPublicDownloads(
+                                context = context,
+                                sourceDocx = docxFile,
+                                displayName = fileName.trim()
+                            )
+                            if (savedUri != null) {
+                                Toast.makeText(
+                                    context,
+                                    "Đã lưu file Word (.docx) vào Downloads/DocScanPro",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                onDismiss()
+                            } else {
+                                errorText = "Không thể lưu file Word vào Downloads"
+                            }
+                        }
+                    }
+
+                    ExportFormat.JPG -> {
+                        val pageFiles = document.orderedPages
+                            .map { File(it.processedPath) }
+                            .filter { it.exists() }
+                        if (shareImmediately) {
+                            ShareHelper.shareImages(context, pageFiles, fileName.trim())
+                            onDismiss()
+                        } else {
+                            statusText = "Đang lưu ${pageFiles.size} ảnh JPG vào Thư viện..."
+                            val count = repository.exportDocumentToGalleryJpg(
+                                documentId = document.document.id,
+                                quality = quality
+                            )
                             Toast.makeText(
                                 context,
-                                "Đã lưu PDF vào Downloads/DocScanPro",
+                                "Đã lưu $count ảnh JPG vào Pictures/DocScanPro",
                                 Toast.LENGTH_LONG
                             ).show()
                             onDismiss()
-                        } else {
-                            errorText = "Không thể lưu vào thư mục Downloads"
                         }
-                    }
-                } else {
-                    val pageFiles = document.orderedPages
-                        .map { File(it.processedPath) }
-                        .filter { it.exists() }
-                    if (shareImmediately) {
-                        ShareHelper.shareImages(context, pageFiles, fileName.trim())
-                        onDismiss()
-                    } else {
-                        statusText = "Đang lưu ${pageFiles.size} ảnh JPG vào Thư viện..."
-                        val count = repository.exportDocumentToGalleryJpg(
-                            documentId = document.document.id,
-                            quality = quality
-                        )
-                        Toast.makeText(
-                            context,
-                            "Đã lưu $count ảnh JPG vào Pictures/DocScanPro",
-                            Toast.LENGTH_LONG
-                        ).show()
-                        onDismiss()
                     }
                 }
             } catch (t: Throwable) {
@@ -190,35 +240,43 @@ fun ExportBottomSheet(
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
                 text = "Xuất & Chia sẻ tài liệu",
                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
             )
             Text(
-                text = "${document.pages.size} trang • Hỗ trợ chia sẻ Google Drive, Zalo, Email",
+                text = "${document.pages.size} trang • PDF tìm kiếm, Word (.docx) chỉnh sửa được hoặc Ảnh JPG",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            // Format selector: PDF vs JPG
+            // 3-Way Format selector: PDF | Word (.docx) | JPG
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 SegmentedButton(
                     selected = format == ExportFormat.PDF,
                     onClick = { format = ExportFormat.PDF },
-                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                    icon = { Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 3),
+                    icon = { Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp)) }
                 ) {
-                    Text("File PDF")
+                    Text("PDF", fontSize = 12.sp, maxLines = 1)
+                }
+                SegmentedButton(
+                    selected = format == ExportFormat.DOCX,
+                    onClick = { format = ExportFormat.DOCX },
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 3),
+                    icon = { Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                ) {
+                    Text("Word", fontSize = 12.sp, maxLines = 1)
                 }
                 SegmentedButton(
                     selected = format == ExportFormat.JPG,
                     onClick = { format = ExportFormat.JPG },
-                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                    icon = { Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(18.dp)) }
+                    shape = SegmentedButtonDefaults.itemShape(index = 2, count = 3),
+                    icon = { Icon(Icons.Default.Image, contentDescription = null, modifier = Modifier.size(16.dp)) }
                 ) {
-                    Text("Ảnh JPG")
+                    Text("JPG", fontSize = 12.sp, maxLines = 1)
                 }
             }
 
@@ -226,43 +284,115 @@ fun ExportBottomSheet(
                 value = fileName,
                 onValueChange = { fileName = it },
                 label = { Text("Tên tệp") },
-                suffix = { Text(if (format == ExportFormat.PDF) ".pdf" else "_trang_1.jpg") },
+                suffix = {
+                    Text(
+                        when (format) {
+                            ExportFormat.PDF -> ".pdf"
+                            ExportFormat.DOCX -> ".docx"
+                            ExportFormat.JPG -> "_trang_1.jpg"
+                        }
+                    )
+                },
                 singleLine = true,
                 enabled = !isExporting,
                 modifier = Modifier.fillMaxWidth()
             )
 
-            // Quality selection
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    "Chất lượng ảnh",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    ExportQuality.entries.forEach { q ->
-                        FilterChip(
-                            selected = quality == q,
-                            onClick = { if (!isExporting) quality = q },
-                            label = {
-                                Text(
-                                    when (q) {
-                                        ExportQuality.HIGH -> "Cao"
-                                        ExportQuality.MEDIUM -> "Cân bằng"
-                                        ExportQuality.COMPACT -> "Nhỏ gọn"
-                                    }
-                                )
-                            }
+            if (format == ExportFormat.PDF || format == ExportFormat.JPG) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Chất lượng & mật độ (PPI)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ExportQuality.entries.forEach { q ->
+                            FilterChip(
+                                selected = quality == q,
+                                onClick = { if (!isExporting) quality = q },
+                                label = { Text(q.displayNameVi, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (format == ExportFormat.DOCX) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Thứ tự đọc và bố cục xuất Word",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        ReadingOrderMode.entries.forEach { order ->
+                            FilterChip(
+                                selected = readingOrder == order,
+                                onClick = { if (!isExporting) readingOrder = order },
+                                label = { Text(order.displayNameVi, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+
+                    Text(
+                        "Ngôn ngữ OCR cho trang chưa đọc chữ",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        OcrLanguageMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = wordOcrMode == mode,
+                                onClick = { if (!isExporting) wordOcrMode = mode },
+                                label = {
+                                    Text(
+                                        when (mode) {
+                                            OcrLanguageMode.VIETNAMESE_ENGLISH -> "Việt + Anh"
+                                            OcrLanguageMode.VIETNAMESE -> "Tiếng Việt"
+                                            OcrLanguageMode.ENGLISH -> "Tiếng Anh"
+                                            OcrLanguageMode.FAST_LATIN -> "Nhanh (ML Kit)"
+                                        },
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Đọc kỹ tiếng Việt (tiền xử lý chống mất dấu)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                "Tự căn thẳng chữ nghiêng & tăng tương phản trước khi trích xuất chữ",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = wordPreprocessOcr,
+                            onCheckedChange = { if (!isExporting) wordPreprocessOcr = it }
                         )
                     }
                 }
             }
 
             if (format == ExportFormat.PDF) {
-                // Page size selection
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         "Khổ giấy PDF",
@@ -280,7 +410,7 @@ fun ExportBottomSheet(
                                 label = {
                                     Text(
                                         when (size) {
-                                            PdfPageSize.AUTO -> "Tự động"
+                                            PdfPageSize.AUTO -> "Giữ tỷ lệ ảnh"
                                             PdfPageSize.A4 -> "A4"
                                             PdfPageSize.LETTER -> "Letter"
                                         }
@@ -293,7 +423,6 @@ fun ExportBottomSheet(
 
                 HorizontalDivider()
 
-                // Searchable PDF switch
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -322,7 +451,6 @@ fun ExportBottomSheet(
                     )
                 }
 
-                // Password protection switch
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
@@ -417,7 +545,13 @@ fun ExportBottomSheet(
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (format == ExportFormat.PDF) "Lưu về máy" else "Lưu Thư viện")
+                        Text(
+                            when (format) {
+                                ExportFormat.PDF -> "Lưu về máy"
+                                ExportFormat.DOCX -> "Lưu Word"
+                                ExportFormat.JPG -> "Lưu Thư viện"
+                            }
+                        )
                     }
                     Button(
                         onClick = { executeExport(shareImmediately = true) },
@@ -452,7 +586,7 @@ fun ExportBottomSheet(
                                         ocrModeForMissing = repository.settingsRepository.current.defaultOcrMode,
                                         onStatus = { statusText = it }
                                     )
-                                    val result = com.docscan.pro.pdf.GoogleDriveUploader.executeConfiguredDriveUpload(
+                                    val result = GoogleDriveUploader.executeConfiguredDriveUpload(
                                         context = context,
                                         pdfFile = pdfFile,
                                         title = fileName.trim(),
@@ -473,7 +607,7 @@ fun ExportBottomSheet(
                             .fillMaxWidth()
                             .height(46.dp)
                     ) {
-                        Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Tải trực tiếp lên Google Drive", fontWeight = FontWeight.SemiBold)
                     }

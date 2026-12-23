@@ -194,6 +194,7 @@ fun ScannerScreen(
             if (startInNativeCamera) CaptureEngineMode.NATIVE_CAMERA else CaptureEngineMode.IN_APP_PRO
         )
     }
+    var isBatchMode by remember { mutableStateOf(false) }
     var lightMode by remember { mutableStateOf(ScannerLightMode.AUTO) }
     var showGrid by remember { mutableStateOf(appSettings.defaultShowGrid) }
     var autoCaptureEnabled by remember { mutableStateOf(appSettings.defaultAutoCapture) }
@@ -214,12 +215,27 @@ fun ScannerScreen(
     var processingLabel by remember { mutableStateOf("Đang tạo file PDF sắc nét...") }
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
 
-    // Instant post-capture Adobe Scan review state
+    // Instant post-capture Adobe Scan review state + crash-safe draft session recovery
     var pendingReview by remember { mutableStateOf<ReviewCandidate?>(null) }
     val acceptedPages = remember { mutableStateListOf<PendingCaptureInput>() }
+    val savedDraftCount by repository.draftManager.draftCount.collectAsState()
+    var draftBannerDismissed by remember { mutableStateOf(false) }
     val smoother = remember { QuadSmoother() }
     val captureInFlight = remember { AtomicBoolean(false) }
     var lastAutoCaptureMs by remember { mutableStateOf(0L) }
+
+    fun persistAcceptedDraftAsync() {
+        val snapshot = acceptedPages.toList()
+        scope.launch(Dispatchers.IO) {
+            val durable = repository.draftManager.saveDraftPages(snapshot)
+            withContext(Dispatchers.Main) {
+                if (acceptedPages.size == durable.size) {
+                    acceptedPages.clear()
+                    acceptedPages.addAll(durable)
+                }
+            }
+        }
+    }
 
     // Native Stock Camera launcher (ACTION_IMAGE_CAPTURE -> full 12MP-50MP stock camera JPEG!)
     var pendingNativePhotoFile by remember { mutableStateOf<File?>(null) }
@@ -229,11 +245,27 @@ fun ScannerScreen(
         val file = pendingNativePhotoFile
         pendingNativePhotoFile = null
         if (success && file != null && file.exists() && file.length() > 0L) {
-            pendingReview = ReviewCandidate(
-                photoFile = file,
-                detectedQuad = null,
-                fromNativeCamera = true
-            )
+            if (isBatchMode) {
+                acceptedPages.add(
+                    PendingCaptureInput(
+                        sourceFile = file,
+                        detectedQuad = null,
+                        filter = defaultFilter
+                    )
+                )
+                persistAcceptedDraftAsync()
+                Toast.makeText(
+                    context,
+                    "Hàng loạt: Đã lưu tạm trang ${acceptedPages.size} • Nhấn chụp tiếp hoặc Lưu PDF",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                pendingReview = ReviewCandidate(
+                    photoFile = file,
+                    detectedQuad = null,
+                    fromNativeCamera = true
+                )
+            }
         } else {
             file?.delete()
         }
@@ -344,12 +376,28 @@ fun ScannerScreen(
                     scope.launch {
                         delay(100)
                         shutterFlash = false
-                        // Always run fresh AI corner detection directly on the saved full-res photo
-                        pendingReview = ReviewCandidate(
-                            photoFile = photoFile,
-                            detectedQuad = quadSnapshot,
-                            fromNativeCamera = false
-                        )
+                        if (isBatchMode) {
+                            acceptedPages.add(
+                                PendingCaptureInput(
+                                    sourceFile = photoFile,
+                                    detectedQuad = null,
+                                    filter = defaultFilter
+                                )
+                            )
+                            persistAcceptedDraftAsync()
+                            Toast.makeText(
+                                context,
+                                "Hàng loạt: Đã chụp trang ${acceptedPages.size}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            // Always run fresh AI corner detection directly on the saved full-res photo
+                            pendingReview = ReviewCandidate(
+                                photoFile = photoFile,
+                                detectedQuad = quadSnapshot,
+                                fromNativeCamera = false
+                            )
+                        }
                     }
                 }
 
@@ -430,6 +478,7 @@ fun ScannerScreen(
                     folderId = folderId
                 )
                 acceptedPages.clear()
+                withContext(Dispatchers.IO) { repository.draftManager.clearDraft() }
                 Toast.makeText(
                     context,
                     "Đã lưu file PDF trong Downloads/DocScanPro",
@@ -514,6 +563,7 @@ fun ScannerScreen(
             onKeepAndContinue = { input ->
                 defaultFilter = input.filter
                 acceptedPages.add(input)
+                persistAcceptedDraftAsync()
                 val wasNative = review.fromNativeCamera
                 pendingReview = null
                 Toast.makeText(
@@ -985,6 +1035,73 @@ fun ScannerScreen(
                         }
                     }
 
+                    // Crash/Exit Draft Recovery Banner ("Khôi phục N ảnh đang dở")
+                    if (acceptedPages.isEmpty() && savedDraftCount > 0 && !draftBannerDismissed && appendToDocumentId == null) {
+                        Surface(
+                            color = Color(0xFF1D4ED8).copy(alpha = 0.94f),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(horizontal = 12.dp, vertical = 52.dp)
+                                .fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Khôi phục $savedDraftCount ảnh đang dở",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color.White,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            scope.launch {
+                                                val restored = withContext(Dispatchers.IO) {
+                                                    repository.draftManager.loadDraftPages()
+                                                }
+                                                acceptedPages.clear()
+                                                acceptedPages.addAll(restored)
+                                                Toast.makeText(
+                                                    context,
+                                                    "Đã khôi phục ${restored.size} trang • Chụp tiếp hoặc nhấn Lưu PDF",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        }
+                                ) {
+                                    Text(
+                                        text = "Khôi phục",
+                                        color = AdobeBlue,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Bỏ",
+                                    color = Color.White.copy(alpha = 0.82f),
+                                    fontSize = 11.sp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            draftBannerDismissed = true
+                                            scope.launch(Dispatchers.IO) { repository.draftManager.clearDraft() }
+                                        }
+                                        .padding(horizontal = 6.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+
                     // Zoom Pills (1x / 1.5x / 2x)
                     if (maxZoom > 1.2f && captureMode == CaptureEngineMode.IN_APP_PRO) {
                         Row(
@@ -1029,48 +1146,111 @@ fun ScannerScreen(
                     .padding(top = 10.dp, bottom = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Clean 2-Mode Pill Selector: Quét trực tiếp vs Camera gốc máy (100% stock camera sharpness!)
+                // Mode Row: Camera Engine (Quét trực tiếp / Camera gốc) + Single / Batch toggle
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .padding(3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    CaptureEngineMode.entries.forEach { mode ->
-                        val active = captureMode == mode
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        CaptureEngineMode.entries.forEach { mode ->
+                            val active = captureMode == mode
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = if (active) AdobeBlue else Color.Transparent,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .clickable {
+                                        captureMode = mode
+                                        if (mode == CaptureEngineMode.NATIVE_CAMERA) {
+                                            launchNativeStockCamera()
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (mode == CaptureEngineMode.NATIVE_CAMERA) {
+                                        Icon(
+                                            Icons.Default.PhotoCamera,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                    }
+                                    Text(
+                                        text = if (mode == CaptureEngineMode.NATIVE_CAMERA) "Camera gốc" else "Trực tiếp",
+                                        color = if (active) Color.White else Color.White.copy(alpha = 0.75f),
+                                        fontSize = 11.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.width(8.dp))
+
+                    // Single vs Continuous Batch Mode Pill ("Đơn" | "Hàng loạt")
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
                         Surface(
                             shape = RoundedCornerShape(20.dp),
-                            color = if (active) AdobeBlue else Color.Transparent,
+                            color = if (!isBatchMode) Color(0xFF283142) else Color.Transparent,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .clickable { isBatchMode = false }
+                        ) {
+                            Text(
+                                text = "Đơn",
+                                color = if (!isBatchMode) Color.White else Color.White.copy(alpha = 0.68f),
+                                fontSize = 11.sp,
+                                fontWeight = if (!isBatchMode) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = if (isBatchMode) ScanCyan.copy(alpha = 0.85f) else Color.Transparent,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(20.dp))
                                 .clickable {
-                                    captureMode = mode
-                                    if (mode == CaptureEngineMode.NATIVE_CAMERA) {
-                                        launchNativeStockCamera()
-                                    }
+                                    isBatchMode = true
+                                    Toast.makeText(
+                                        context,
+                                        "Chế độ Hàng loạt: chụp liên tiếp nhiều trang không cần dừng xem lại",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
                                 }
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (mode == CaptureEngineMode.NATIVE_CAMERA) {
-                                    Icon(
-                                        Icons.Default.PhotoCamera,
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    Spacer(Modifier.width(5.dp))
-                                }
-                                Text(
-                                    text = mode.labelVi,
-                                    color = if (active) Color.White else Color.White.copy(alpha = 0.75f),
-                                    fontSize = 12.sp,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
-                                )
-                            }
+                            Text(
+                                text = "Hàng loạt",
+                                color = if (isBatchMode) Color(0xFF06202B) else Color.White.copy(alpha = 0.68f),
+                                fontSize = 11.sp,
+                                fontWeight = if (isBatchMode) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                            )
                         }
                     }
                 }

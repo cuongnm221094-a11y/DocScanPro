@@ -38,16 +38,19 @@ import androidx.compose.material.icons.automirrored.filled.TextSnippet
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.CallMerge
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhotoCamera
@@ -56,6 +59,7 @@ import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -132,10 +136,12 @@ fun HomeScreen(
     onOpenScanner: (folderId: Long?, startInNativeCamera: Boolean) -> Unit,
     onAddPagesToDocument: (documentId: Long) -> Unit,
     onOpenDocument: (documentId: Long) -> Unit,
-    onOpenSettings: () -> Unit = {}
+    onOpenSettings: () -> Unit = {},
+    onOpenPdfTools: (initialTab: Int) -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsState()
     val toastMsg by viewModel.toastMessage.collectAsState()
+    val savedDraftCount by repository.draftManager.draftCount.collectAsState()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -384,6 +390,97 @@ fun HomeScreen(
                         unfocusedContainerColor = MaterialTheme.colorScheme.surface
                     )
                 )
+
+                // Draft Recovery Banner (if user exited or crashed mid-scan)
+                if (savedDraftCount > 0) {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.History,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Khôi phục $savedDraftCount ảnh đang dở",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                Text(
+                                    text = "Mở lại phiên chụp trước để tiếp tục lưu PDF",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = { onOpenScanner(state.selectedFolderId, false) }
+                            ) {
+                                Text("Tiếp tục", fontWeight = FontWeight.Bold)
+                            }
+                            IconButton(
+                                onClick = {
+                                    scope.launch { repository.draftManager.clearDraft() }
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Bỏ bản nháp",
+                                    modifier = Modifier.size(18.dp),
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Quick Office PDF Tools Strip
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item {
+                        QuickPdfToolPill(
+                            icon = Icons.Default.CallMerge,
+                            label = "Ghép PDF",
+                            accentColor = Color(0xFF1473E6),
+                            onClick = { onOpenPdfTools(0) }
+                        )
+                    }
+                    item {
+                        QuickPdfToolPill(
+                            icon = Icons.Default.ContentCut,
+                            label = "Tách / Cắt ghép",
+                            accentColor = Color(0xFF7C3AED),
+                            onClick = { onOpenPdfTools(1) }
+                        )
+                    }
+                    item {
+                        QuickPdfToolPill(
+                            icon = Icons.Default.UploadFile,
+                            label = "Nhập PDF",
+                            accentColor = Color(0xFF059669),
+                            onClick = { onOpenPdfTools(2) }
+                        )
+                    }
+                }
 
                 // Folder Filter Strip
                 LazyRow(
@@ -1055,7 +1152,7 @@ private fun DocumentOverflowMenu(
             onClick = { onDismiss(); onUploadDrive() }
         )
         DropdownMenuItem(
-            text = { Text("Tùy chọn PDF (Mật khẩu / OCR / JPG)") },
+            text = { Text("Xuất PDF / Word (.docx) / JPG") },
             leadingIcon = { Icon(Icons.Default.PictureAsPdf, contentDescription = null) },
             onClick = { onDismiss(); onExport() }
         )
@@ -1081,6 +1178,42 @@ private fun DocumentOverflowMenu(
             leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
             onClick = { onDismiss(); onDelete() }
         )
+    }
+}
+
+@Composable
+private fun QuickPdfToolPill(
+    icon: ImageVector,
+    label: String,
+    accentColor: Color,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = accentColor.copy(alpha = 0.11f),
+        modifier = Modifier
+            .border(1.dp, accentColor.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = accentColor,
+                modifier = Modifier.size(17.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = accentColor,
+                maxLines = 1
+            )
+        }
     }
 }
 

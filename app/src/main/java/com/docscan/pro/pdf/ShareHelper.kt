@@ -52,6 +52,45 @@ object ShareHelper {
         }.getOrDefault(false)
     }
 
+    fun shareDocx(context: Context, docxFile: File, title: String) {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            docxFile
+        )
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = DocxExportEngine.DOCX_MIME_TYPE
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, title)
+            putExtra(Intent.EXTRA_TITLE, docxFile.name)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            clipData = ClipData.newRawUri(docxFile.name, uri)
+        }
+        val chooser = Intent.createChooser(intent, "Chia sẻ file Word (.docx) qua...").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(chooser)
+    }
+
+    fun openDocxExternally(context: Context, docxFile: File): Boolean {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            docxFile
+        )
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, DocxExportEngine.DOCX_MIME_TYPE)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(Intent.createChooser(viewIntent, "Mở file Word bằng...").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+            true
+        }.getOrDefault(false)
+    }
+
     fun shareImages(context: Context, imageFiles: List<File>, title: String) {
         if (imageFiles.isEmpty()) return
         val authority = "${context.packageName}.fileprovider"

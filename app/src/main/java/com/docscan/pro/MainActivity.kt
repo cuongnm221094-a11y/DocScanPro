@@ -21,6 +21,7 @@ import com.docscan.pro.data.DocumentRepository
 import com.docscan.pro.ui.screens.CropScreen
 import com.docscan.pro.ui.screens.DocumentEditorScreen
 import com.docscan.pro.ui.screens.HomeScreen
+import com.docscan.pro.ui.screens.PdfToolsScreen
 import com.docscan.pro.ui.screens.ScannerScreen
 import com.docscan.pro.ui.screens.SettingsScreen
 import com.docscan.pro.ui.theme.DocScanTheme
@@ -112,6 +113,11 @@ private fun DocScanNavHost(
                     navController.navigate("settings") {
                         launchSingleTop = true
                     }
+                },
+                onOpenPdfTools = { initialTab ->
+                    navController.navigate("pdf_tools/$initialTab") {
+                        launchSingleTop = true
+                    }
                 }
             )
         }
@@ -120,6 +126,23 @@ private fun DocScanNavHost(
             SettingsScreen(
                 settingsRepository = settingsRepository,
                 onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(
+            route = "pdf_tools/{tab}",
+            arguments = listOf(navArgument("tab") { type = NavType.IntType; defaultValue = 0 })
+        ) { entry ->
+            val tab = entry.arguments?.getInt("tab") ?: 0
+            PdfToolsScreen(
+                repository = repository,
+                initialTab = tab,
+                onBack = { navController.popBackStack() },
+                onOpenDocument = { docId ->
+                    navController.navigate("editor/$docId") {
+                        popUpTo("pdf_tools/{tab}") { inclusive = true }
+                    }
+                }
             )
         }
 

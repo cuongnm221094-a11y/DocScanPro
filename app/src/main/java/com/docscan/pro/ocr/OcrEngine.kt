@@ -25,6 +25,12 @@ enum class OcrLanguageMode(val displayNameVi: String, val tessLang: String?) {
     FAST_LATIN("Nhanh - Latin (ML Kit)", null)
 }
 
+enum class OcrLayoutMode(val displayNameVi: String, val psm: Int) {
+    AUTO("Tự nhận bố cục", TessBaseAPI.PageSegMode.PSM_AUTO),
+    SINGLE_BLOCK("Một khối văn bản", TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK),
+    SPARSE_TEXT("Chữ rời trên ảnh", TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT)
+}
+
 @Serializable
 data class OcrTextLine(
     val text: String,
@@ -55,7 +61,7 @@ data class OcrPageResult(
 /**
  * Dual-engine 100% offline OCR service:
  * - Primary: Tesseract 5 LSTM (bundled vie.traineddata + eng.traineddata) for accurate Vietnamese diacritics
- *   with exact line bounding boxes for Searchable PDF embedding.
+ *   with selectable layout segmentation (PSM) and optional anti-skew / illumination preprocessing.
  * - Secondary / Fallback: Google ML Kit Text Recognition (bundled on-device Latin recognizer).
  */
 class OcrEngine(private val context: Context) {
@@ -65,11 +71,13 @@ class OcrEngine(private val context: Context) {
 
     suspend fun recognizeFile(
         imageFile: File,
-        mode: OcrLanguageMode = OcrLanguageMode.VIETNAMESE_ENGLISH
+        mode: OcrLanguageMode = OcrLanguageMode.VIETNAMESE_ENGLISH,
+        layoutMode: OcrLayoutMode = OcrLayoutMode.AUTO,
+        preprocessForOcr: Boolean = false
     ): OcrPageResult = withContext(Dispatchers.Default) {
         val bitmap = PerspectiveTransformer.decodeNormalizedBitmap(imageFile, maxDim = 2200)
         try {
-            recognizeBitmap(bitmap, mode)
+            recognizeBitmap(bitmap, mode, layoutMode, preprocessForOcr)
         } finally {
             bitmap.recycle()
         }
@@ -77,25 +85,53 @@ class OcrEngine(private val context: Context) {
 
     suspend fun recognizeBitmap(
         bitmap: Bitmap,
-        mode: OcrLanguageMode = OcrLanguageMode.VIETNAMESE_ENGLISH
+        mode: OcrLanguageMode = OcrLanguageMode.VIETNAMESE_ENGLISH,
+        layoutMode: OcrLayoutMode = OcrLayoutMode.AUTO,
+        preprocessForOcr: Boolean = false
     ): OcrPageResult = withContext(Dispatchers.Default) {
-        if (mode == OcrLanguageMode.FAST_LATIN || mode.tessLang == null) {
-            return@withContext recognizeWithMlKit(bitmap)
+        var prepared: Bitmap = bitmap
+        var ownsPrepared = false
+        if (preprocessForOcr) {
+            val (deskewed, _) = PerspectiveTransformer.estimateAndApplySoftDeskew(bitmap)
+            val enhanced = try {
+                com.docscan.pro.imaging.DocumentFilterEngine.applyFilter(
+                    source = deskewed,
+                    filter = com.docscan.pro.imaging.ScanFilter.GRAYSCALE,
+                    filterIntensity = 1.15f,
+                    sharpness = 0.35f
+                )
+            } finally {
+                if (deskewed !== bitmap) deskewed.recycle()
+            }
+            prepared = enhanced
+            ownsPrepared = true
         }
 
-        // Try Tesseract first for accurate Vietnamese diacritics; gracefully fall back to ML Kit if unavailable
-        val tessResult = runCatching {
-            recognizeWithTesseract(bitmap, mode.tessLang)
-        }.getOrNull()
+        try {
+            if (mode == OcrLanguageMode.FAST_LATIN || mode.tessLang == null) {
+                return@withContext recognizeWithMlKit(prepared)
+            }
 
-        if (tessResult != null) {
-            tessResult
-        } else {
-            recognizeWithMlKit(bitmap)
+            // Try Tesseract first for accurate Vietnamese diacritics; gracefully fall back to ML Kit if unavailable
+            val tessResult = runCatching {
+                recognizeWithTesseract(prepared, mode.tessLang, layoutMode)
+            }.getOrNull()
+
+            if (tessResult != null) {
+                tessResult
+            } else {
+                recognizeWithMlKit(prepared)
+            }
+        } finally {
+            if (ownsPrepared && prepared !== bitmap) prepared.recycle()
         }
     }
 
-    private suspend fun recognizeWithTesseract(bitmap: Bitmap, lang: String): OcrPageResult =
+    private suspend fun recognizeWithTesseract(
+        bitmap: Bitmap,
+        lang: String,
+        layoutMode: OcrLayoutMode
+    ): OcrPageResult =
         tessMutex.withLock {
             ensureTessDataInstalled()
             val tess = TessBaseAPI()
@@ -104,7 +140,7 @@ class OcrEngine(private val context: Context) {
                 if (!ok) {
                     error("Không thể khởi tạo Tesseract cho ngôn ngữ: $lang")
                 }
-                tess.pageSegMode = TessBaseAPI.PageSegMode.PSM_AUTO
+                tess.pageSegMode = layoutMode.psm
                 tess.setImage(bitmap)
 
                 val fullText = tess.utF8Text?.trim().orEmpty()

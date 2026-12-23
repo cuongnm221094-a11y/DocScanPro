@@ -66,6 +66,8 @@ data class PageEntity(
     val filterName: String = ScanFilter.AUTO_COLOR.name,
     val brightness: Float = 0f,
     val contrast: Float = 1f,
+    val filterIntensity: Float = 1.0f,
+    val sharpness: Float = 0f,
     val ocrText: String = "",
     val ocrResultJson: String? = null,
     val updatedAt: Long = System.currentTimeMillis()

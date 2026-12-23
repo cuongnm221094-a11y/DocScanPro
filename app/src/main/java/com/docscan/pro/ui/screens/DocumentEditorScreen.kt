@@ -10,7 +10,13 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.material.icons.filled.Compare
+import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Straighten
+import androidx.compose.material3.FilterChip
+import com.docscan.pro.imaging.FilterIntensity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -163,7 +169,32 @@ fun DocumentEditorScreen(
     var contrast by remember(currentPage.id, currentPage.contrast) {
         mutableFloatStateOf(currentPage.contrast)
     }
+    var filterIntensity by remember(currentPage.id, currentPage.filterIntensity) {
+        mutableFloatStateOf(currentPage.filterIntensity)
+    }
+    var sharpness by remember(currentPage.id, currentPage.sharpness) {
+        mutableFloatStateOf(currentPage.sharpness)
+    }
     var filterPreviews by remember { mutableStateOf<Map<ScanFilter, Bitmap>>(emptyMap()) }
+
+    fun applyCurrentFilter(label: String) {
+        scope.launch {
+            isBusy = true
+            busyLabel = label
+            try {
+                repository.updatePageFilter(
+                    pageId = currentPage.id,
+                    filter = selectedFilter,
+                    brightness = brightness,
+                    contrast = contrast,
+                    filterIntensity = filterIntensity,
+                    sharpness = sharpness
+                )
+            } finally {
+                isBusy = false
+            }
+        }
+    }
 
     LaunchedEffect(showFilterPanel, currentPage.id, currentPage.updatedAt) {
         if (showFilterPanel) {
@@ -258,7 +289,7 @@ fun DocumentEditorScreen(
                     ) {
                         Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(17.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("Xuất PDF", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Xuất tệp", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             )
@@ -270,7 +301,7 @@ fun DocumentEditorScreen(
                 modifier = Modifier.navigationBarsPadding()
             ) {
                 Column {
-                    // Expandable Adobe Scan Filter + Brightness/Contrast Panel
+                    // Expandable Adobe Scan Filter + Intensity + Brightness/Contrast/Sharpness Panel
                     AnimatedVisibility(visible = showFilterPanel) {
                         Column(
                             modifier = Modifier
@@ -291,20 +322,7 @@ fun DocumentEditorScreen(
                                             .clip(RoundedCornerShape(10.dp))
                                             .clickable(enabled = !isBusy) {
                                                 selectedFilter = filter
-                                                scope.launch {
-                                                    isBusy = true
-                                                    busyLabel = "Đang áp dụng bộ lọc ${filter.displayNameVi}..."
-                                                    try {
-                                                        repository.updatePageFilter(
-                                                            currentPage.id,
-                                                            filter,
-                                                            brightness,
-                                                            contrast
-                                                        )
-                                                    } finally {
-                                                        isBusy = false
-                                                    }
-                                                }
+                                                applyCurrentFilter("Đang áp dụng bộ lọc ${filter.displayNameVi}...")
                                             }
                                             .padding(4.dp)
                                     ) {
@@ -349,30 +367,41 @@ fun DocumentEditorScreen(
                                 }
                             }
 
-                            // Brightness & Contrast Sliders
-                            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                            // Filter Intensity selector (Nhẹ / Vừa / Mạnh)
+                            if (selectedFilter != ScanFilter.ORIGINAL) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text("Cường độ", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(68.dp))
+                                    val activeLevel = FilterIntensity.fromFactor(filterIntensity)
+                                    FilterIntensity.entries.forEach { level ->
+                                        FilterChip(
+                                            selected = activeLevel == level,
+                                            onClick = {
+                                                if (!isBusy) {
+                                                    filterIntensity = level.factor
+                                                    applyCurrentFilter("Đang đặt cường độ ${level.displayNameVi}...")
+                                                }
+                                            },
+                                            label = { Text(level.displayNameVi, fontSize = 11.sp) }
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Brightness, Contrast & Sharpness Sliders
+                            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text("Độ sáng", fontSize = 12.sp, modifier = Modifier.width(74.dp))
                                     Slider(
                                         value = brightness,
                                         onValueChange = { brightness = it },
                                         valueRange = -0.30f..0.30f,
-                                        onValueChangeFinished = {
-                                            scope.launch {
-                                                isBusy = true
-                                                busyLabel = "Đang chỉnh độ sáng..."
-                                                try {
-                                                    repository.updatePageFilter(
-                                                        currentPage.id,
-                                                        selectedFilter,
-                                                        brightness,
-                                                        contrast
-                                                    )
-                                                } finally {
-                                                    isBusy = false
-                                                }
-                                            }
-                                        },
+                                        onValueChangeFinished = { applyCurrentFilter("Đang chỉnh độ sáng...") },
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
@@ -382,34 +411,45 @@ fun DocumentEditorScreen(
                                         value = contrast,
                                         onValueChange = { contrast = it },
                                         valueRange = 0.7f..1.6f,
-                                        onValueChangeFinished = {
-                                            scope.launch {
-                                                isBusy = true
-                                                busyLabel = "Đang chỉnh tương phản..."
-                                                try {
-                                                    repository.updatePageFilter(
-                                                        currentPage.id,
-                                                        selectedFilter,
-                                                        brightness,
-                                                        contrast
-                                                    )
-                                                } finally {
-                                                    isBusy = false
-                                                }
-                                            }
-                                        },
+                                        onValueChangeFinished = { applyCurrentFilter("Đang chỉnh tương phản...") },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("Chi tiết", fontSize = 12.sp, modifier = Modifier.width(74.dp))
+                                    Slider(
+                                        value = sharpness,
+                                        onValueChange = { sharpness = it },
+                                        valueRange = -0.4f..1.0f,
+                                        onValueChangeFinished = { applyCurrentFilter("Đang chỉnh độ sắc nét...") },
                                         modifier = Modifier.weight(1f)
                                     )
                                 }
                             }
 
-                            if (pages.size > 1) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp),
-                                    horizontalArrangement = Arrangement.End
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(
+                                    enabled = !isBusy && (brightness != 0f || contrast != 1f || filterIntensity != 1f || sharpness != 0f),
+                                    onClick = {
+                                        brightness = 0f
+                                        contrast = 1f
+                                        filterIntensity = 1.0f
+                                        sharpness = 0f
+                                        applyCurrentFilter("Đang đặt lại tinh chỉnh ảnh...")
+                                    }
                                 ) {
+                                    Icon(Icons.Default.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Đặt lại", fontSize = 12.sp)
+                                }
+
+                                if (pages.size > 1) {
                                     TextButton(
                                         enabled = !isBusy,
                                         onClick = {
@@ -418,10 +458,12 @@ fun DocumentEditorScreen(
                                                 busyLabel = "Đang áp dụng bộ lọc cho cả ${pages.size} trang..."
                                                 try {
                                                     repository.applyFilterToAllPages(
-                                                        documentId,
-                                                        selectedFilter,
-                                                        brightness,
-                                                        contrast
+                                                        documentId = documentId,
+                                                        filter = selectedFilter,
+                                                        brightness = brightness,
+                                                        contrast = contrast,
+                                                        filterIntensity = filterIntensity,
+                                                        sharpness = sharpness
                                                     )
                                                     Toast.makeText(
                                                         context,
@@ -436,7 +478,7 @@ fun DocumentEditorScreen(
                                     ) {
                                         Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Áp dụng tất cả ${pages.size} trang")
+                                        Text("Áp dụng tất cả ${pages.size} trang", fontSize = 12.sp)
                                     }
                                 }
                             }
@@ -474,6 +516,31 @@ fun DocumentEditorScreen(
                         }
                         item {
                             EditorToolButton(
+                                icon = Icons.Default.Straighten,
+                                label = "Căn thẳng",
+                                onClick = {
+                                    if (!isBusy) {
+                                        scope.launch {
+                                            isBusy = true
+                                            busyLabel = "Đang phân tích & căn thẳng chữ nghiêng..."
+                                            try {
+                                                val angle = repository.deskewPage(currentPage.id)
+                                                val msg = if (kotlin.math.abs(angle) >= 0.7f) {
+                                                    "Đã căn thẳng trang (${String.format("%+.1f°", angle)})"
+                                                } else {
+                                                    "Các dòng chữ trên trang đã thẳng sẵn"
+                                                }
+                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                            } finally {
+                                                isBusy = false
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                        item {
+                            EditorToolButton(
                                 icon = Icons.AutoMirrored.Filled.RotateRight,
                                 label = "Xoay",
                                 onClick = {
@@ -502,7 +569,7 @@ fun DocumentEditorScreen(
                         item {
                             EditorToolButton(
                                 icon = Icons.Default.TextFields,
-                                label = if (currentPage.ocrText.isNotBlank()) "OCR ✓" else "OCR",
+                                label = if (currentPage.ocrText.isNotBlank()) "Soát chữ ✓" else "Đọc chữ",
                                 highlighted = currentPage.ocrText.isNotBlank(),
                                 onClick = { showOcrSheet = true }
                             )
@@ -900,7 +967,32 @@ private fun ZoomablePageViewer(page: PageEntity) {
     val context = LocalContext.current
     var scale by remember(page.id, page.updatedAt) { mutableFloatStateOf(1f) }
     var offset by remember(page.id, page.updatedAt) { mutableStateOf(Offset.Zero) }
+    var isComparingOriginal by remember(page.id, page.updatedAt) { mutableStateOf(false) }
+    var originalPreviewBmp by remember(page.id, page.updatedAt) { mutableStateOf<Bitmap?>(null) }
     val file = File(page.processedPath)
+
+    LaunchedEffect(isComparingOriginal, page.id, page.updatedAt) {
+        if (isComparingOriginal && originalPreviewBmp == null) {
+            val rendered = withContext(Dispatchers.Default) {
+                runCatching {
+                    PerspectiveTransformer.renderOriginalComparePreview(
+                        originalFile = File(page.originalPath),
+                        quad = page.quad(),
+                        rotationDegrees = page.rotationDegrees,
+                        maxDim = 1400
+                    )
+                }.getOrNull()
+            }
+            originalPreviewBmp = rendered
+        }
+    }
+
+    DisposableEffect(page.id, page.updatedAt) {
+        onDispose {
+            originalPreviewBmp?.recycle()
+            originalPreviewBmp = null
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -919,6 +1011,18 @@ private fun ZoomablePageViewer(page: PageEntity) {
                         Offset.Zero
                     }
                 }
+            }
+            .pointerInput(page.id) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (scale > 1.2f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            scale = 2.5f
+                        }
+                    }
+                )
             },
         contentAlignment = Alignment.Center
     ) {
@@ -933,17 +1037,86 @@ private fun ZoomablePageViewer(page: PageEntity) {
                 translationY = offset.y
             )
         ) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(file)
-                    .memoryCacheKey("${file.absolutePath}_${file.lastModified()}_${page.updatedAt}")
-                    .diskCacheKey("${file.absolutePath}_${file.lastModified()}_${page.updatedAt}")
-                    .crossfade(true)
-                    .build(),
-                contentDescription = "Trang đã quét",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize()
-            )
+            val origBmp = originalPreviewBmp
+            if (isComparingOriginal && origBmp != null && !origBmp.isRecycled) {
+                Image(
+                    bitmap = origBmp.asImageBitmap(),
+                    contentDescription = "Ảnh gốc chưa lọc",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(file)
+                        .memoryCacheKey("${file.absolutePath}_${file.lastModified()}_${page.updatedAt}")
+                        .diskCacheKey("${file.absolutePath}_${file.lastModified()}_${page.updatedAt}")
+                        .crossfade(true)
+                        .build(),
+                    contentDescription = "Trang đã quét",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+
+        // Top badge when comparing with original or zoomed
+        if (isComparingOriginal) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 8.dp)
+            ) {
+                Text(
+                    text = "Ảnh gốc (chưa lọc)",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
+        }
+
+        // Floating Hold-to-Compare "So với ảnh gốc" Pill
+        if (page.filter() != ScanFilter.ORIGINAL) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = if (isComparingOriginal) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.65f),
+                shadowElevation = 3.dp,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(10.dp)
+                    .pointerInput(page.id) {
+                        detectTapGestures(
+                            onPress = {
+                                isComparingOriginal = true
+                                tryAwaitRelease()
+                                isComparingOriginal = false
+                            }
+                        )
+                    }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Compare,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = if (isComparingOriginal) "Ảnh gốc" else "So với ảnh gốc",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
         }
     }
 }
